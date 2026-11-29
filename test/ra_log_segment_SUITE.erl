@@ -23,6 +23,7 @@ all() ->
 all_tests() ->
     [
      open_close_persists_max_count,
+     append_after_torn_index_record,
      write_then_read,
      write_then_read_file_advise,
      write_then_read_no_checksums,
@@ -209,6 +210,25 @@ open_invalid(Config) ->
     {ok, Fd} = file:open(Fn, [write, raw, binary]),
     {error, missing_segment_header} = ra_log_segment:open(Fn),
     file:close(Fd),
+    ok.
+
+append_after_torn_index_record(Config) ->
+    %% an index record cut short by a full disk: its index and term written,
+    %% its data offset, length and checksum still zero
+    Dir = ?config(data_dir, Config),
+    Fn = filename:join(Dir, "seg1.seg"),
+    {ok, Seg0} = ra_log_segment:open(Fn, #{max_count => 128}),
+    {ok, Seg1} = ra_log_segment:append(Seg0, 1, 2, <<"first">>),
+    ok = ra_log_segment:close(Seg1),
+    {ok, Fd} = file:open(Fn, [read, write, raw, binary]),
+    ok = file:pwrite(Fd, 8 + 32, <<2:64/unsigned, 2:64/unsigned>>),
+    ok = file:close(Fd),
+    {ok, Seg2} = ra_log_segment:open(Fn, #{max_count => 128}),
+    {ok, Seg3} = ra_log_segment:append(Seg2, 2, 2, <<"second">>),
+    ok = ra_log_segment:close(Seg3),
+    {ok, R} = ra_log_segment:open(Fn, #{mode => read}),
+    [{1, 2, <<"first">>}, {2, 2, <<"second">>}] = read_sparse(R, [1, 2]),
+    ok = ra_log_segment:close(R),
     ok.
 
 segref(Config) ->
