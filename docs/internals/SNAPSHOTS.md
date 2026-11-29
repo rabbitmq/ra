@@ -48,6 +48,11 @@ configuration option (part of the mutable `ra_server` config):
   shutdown if `LastApplied - HighestIdx >= N`, where `HighestIdx` is the maximum
   of the current snapshot index, current recovery checkpoint index, or highest
   checkpoint index.
+- A shutdown-time recovery checkpoint is skipped if the runtime node identity
+  differs from the node encoded in the Ra server id. This prevents local pids
+  in a machine state from being serialised under a different node identity if
+  Erlang distribution has already stopped. Recovery then falls back to the
+  existing snapshot/checkpoint and log replay path.
 
 #### Recovery Behavior
 

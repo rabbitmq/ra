@@ -2717,13 +2717,30 @@ terminate(#{cfg := #cfg{log_id = LogId}} = State, Reason) ->
 
 %% @doc Maybe write a recovery checkpoint during shutdown.
 %% Only writes if min_recovery_checkpoint_interval is configured (> 0) and
-%% enough entries have been applied since the last snapshot/checkpoint.
-maybe_write_recovery_checkpoint(#{cfg := #cfg{log_id = LogId,
+%% enough entries have been applied since the last snapshot/checkpoint. A
+%% checkpoint is skipped when the runtime node identity no longer matches the
+%% node encoded in the Ra server id. Serialising local pids after distribution
+%% has stopped would otherwise persist them as belonging to `nonode@nohost'.
+maybe_write_recovery_checkpoint(#{cfg := #cfg{id = Id,
+                                              log_id = LogId}} = State) ->
+    RuntimeNode = node(),
+    case server_id_node_matches_runtime(Id, RuntimeNode) of
+        true ->
+            maybe_write_recovery_checkpoint0(State);
+        false ->
+            {_Name, ServerNode} = Id,
+            ?WARN("~ts: skipping recovery checkpoint because Ra server id node ~tp "
+                  "does not match runtime node ~tp",
+                  [LogId, ServerNode, RuntimeNode]),
+            State
+    end.
+
+maybe_write_recovery_checkpoint0(#{cfg := #cfg{log_id = LogId,
                                               machine = Machine},
-                                  log := Log0,
-                                  cluster := Cluster,
-                                  last_applied := LastApplied,
-                                  machine_state := MacState} = State) ->
+                                   log := Log0,
+                                   cluster := Cluster,
+                                   last_applied := LastApplied,
+                                   machine_state := MacState} = State) ->
     SnapState = ra_log:snapshot_state(Log0),
     MinInterval = get_min_recovery_checkpoint_interval(State),
     case MinInterval of
@@ -2773,6 +2790,9 @@ maybe_write_recovery_checkpoint(#{cfg := #cfg{log_id = LogId,
                     State
             end
     end.
+
+server_id_node_matches_runtime({_Name, ServerNode}, RuntimeNode) ->
+    ServerNode =:= RuntimeNode.
 
 get_min_recovery_checkpoint_interval(#{cfg := #cfg{min_recovery_checkpoint_interval = Interval}}) ->
     Interval.
@@ -4330,6 +4350,15 @@ index_machine_version0_test() ->
     ?assertExit({machine_version_for_index_not_known, _},
                 index_machine_version0(24, S1)),
     ok.
+
+server_id_node_matches_runtime_test() ->
+    RuntimeNode = 'rabbit@host',
+    ?assert(server_id_node_matches_runtime({ra_server, RuntimeNode}, RuntimeNode)),
+    ?assertNot(server_id_node_matches_runtime({ra_server, RuntimeNode}, nonode@nohost)),
+    ?assertNot(server_id_node_matches_runtime({ra_server, RuntimeNode}, 'rabbit@other-host')),
+    %% Non-distributed Ra remains supported when the server id was created
+    %% under the same non-distributed node identity.
+    ?assert(server_id_node_matches_runtime({ra_server, nonode@nohost}, nonode@nohost)).
 
 agreed_commit_test() ->
     % one server
