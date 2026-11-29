@@ -38,6 +38,8 @@ all_tests() ->
      delete_server_keeps_replacement,
      delete_server_keeps_starting_replacement_state,
      delete_server_clears_leaderboard,
+     server_start_failed_in_log_init_restarts,
+     server_start_failed_before_config_starts_again,
      start_cluster_when_member_exits,
      start_cluster_election_timeout,
      start_cluster_timeout_members_exist,
@@ -281,6 +283,51 @@ delete_server_clears_leaderboard(Config) ->
     ok = ra:force_delete_server(default, N1),
     ?assertEqual(undefined, ra_leaderboard:lookup_leader(ClusterName)),
     ok.
+
+%% A server whose first start fails in its log init, on a disk error (a file
+%% where its snapshots directory goes), and whose supervisor gives up: once
+%% the disk works, restart_server brings it back from the config on disk.
+server_start_failed_in_log_init_restarts(Config) ->
+    failed_first_start(Config, fun(Dir) -> filename:join(Dir, "snapshots") end).
+
+%% The same when even the config cannot be written (a file where the server's
+%% directory goes): nothing is registered, and start_server starts it again.
+server_start_failed_before_config_starts_again(Config) ->
+    failed_first_start(Config, fun(Dir) -> Dir end).
+
+failed_first_start(Config, Blocked) ->
+    Name = ?config(test_name, Config),
+    {RaName, _} = N1 = nth_server_name(Config, 1),
+    UId = ra:new_uid(ra_lib:to_binary(Name)),
+    #{data_dir := DataDir} = ra_system:fetch(default),
+    Block = Blocked(filename:join(DataDir, UId)),
+    ok = filelib:ensure_dir(Block),
+    ok = file:write_file(Block, <<"not a directory">>),
+    Conf = #{id => N1,
+             uid => UId,
+             cluster_name => ra_lib:to_binary(Name),
+             initial_members => [N1],
+             machine => add_machine(),
+             log_init_args => #{uid => UId}},
+    _ = ra:start_server(default, Conf),
+    %% its supervisor restarts it, fails again and gives up
+    await_condition(fun() -> whereis(RaName) =:= undefined andalso
+                                 supervisor:which_children(ra_server_sup_sup) =:= []
+                    end, 100),
+    ok = file:delete(Block),
+    ?assertEqual(ok, start_again(N1, Conf)),
+    ok = ra:trigger_election(N1),
+    {ok, 5, _} = ra:process_command(N1, 5, 2000),
+    terminate_cluster([N1]),
+    ok.
+
+%% How an application brings a server back: restart it, or start it if it
+%% was never registered.
+start_again(Id, Conf) ->
+    case ra:restart_server(default, Id) of
+        {error, name_not_registered} -> ra:start_server(default, Conf);
+        Other -> Other
+    end.
 
 start_cluster_when_member_exits(Config) ->
     Name = ?config(test_name, Config),
