@@ -22,6 +22,21 @@ start_link() ->
 init([]) ->
     _ = [ets:new(Table, [named_table, public, {write_concurrency, true}])
          || Table <- ?TABLES],
+    %% Created here rather than by ra_metrics_ets, so that they outlive a
+    %% restart of it: the WAL reads ra_log_snapshot_state, and a server writes
+    %% ra_leaderboard only when its leader or members change.
+    TableFlags = [named_table,
+                  {read_concurrency, true},
+                  {write_concurrency, true},
+                  public],
+    _ = ets:new(ra_log_metrics, [set | TableFlags]),
+    ok = ra_leaderboard:init(),
+    %% Table for ra processes to record their current snapshot index so that
+    %% other processes such as the segment writer can use this value to skip
+    %% stale records and avoid flushing unnecessary data to disk.
+    %% This is written from the ra process so will need write_concurrency.
+    %% {RaUId, ra_index()}
+    _ = ets:new(ra_log_snapshot_state, [set | TableFlags]),
 
     %% configure the logger module from the application config
     Logger = application:get_env(ra, logger_module, logger),
