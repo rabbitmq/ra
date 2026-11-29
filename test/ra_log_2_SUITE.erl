@@ -23,6 +23,7 @@ all_tests() ->
      writes_not_lost_after_multiple_wal_crashes,
      resend_after_written_event_lost_in_wal_crash,
      resend_write_after_tick,
+     first_entry_flushed_to_segment_without_written,
      snapshot_before_written,
      handle_overwrite,
      handle_overwrite_append,
@@ -1554,6 +1555,39 @@ resend_write_after_tick(Config) ->
                                           {1, 2} == ra_log:last_written(L)
                                   end),
     % ct:pal("overvew ~p", [ra_log:overview(Log)]),
+    ra_log:close(Log),
+    ok.
+
+%% The WAL writes the first entry (index 0) of a new log, but its written
+%% event never reaches the log, as when the WAL crashes after the write and
+%% recovers the entry: the entry then reaches a segment, and the log gets a
+%% segments event instead. ra_log:init/1 must return then, not wait 60 s for
+%% a written event that will not come.
+first_entry_flushed_to_segment_without_written(Config) ->
+    Sink = spawn(fun() -> receive stop -> ok end end),
+    meck:new(ra_log_wal, [passthrough]),
+    Redirect = fun (Wal, {UId, _Pid}, Tid, PrevIdx, 0, Term, Cmd) ->
+                       Res = meck:passthrough([Wal, {UId, Sink}, Tid, PrevIdx,
+                                               0, Term, Cmd]),
+                       %% after the write: the entry goes to a segment
+                       ok = ra_log_wal:force_roll_over(Wal),
+                       Res;
+                   (Wal, From, Tid, PrevIdx, Idx, Term, Cmd) ->
+                       meck:passthrough([Wal, From, Tid, PrevIdx, Idx, Term,
+                                         Cmd])
+               end,
+    meck:expect(ra_log_wal, write, Redirect),
+    meck:expect(ra_log_wal, write,
+                fun (Wal, From, Tid, Idx, Term, Cmd) ->
+                        Redirect(Wal, From, Tid, Idx - 1, Idx, Term, Cmd)
+                end),
+    T0 = erlang:monotonic_time(millisecond),
+    Log = ra_log_init(Config),
+    Elapsed = erlang:monotonic_time(millisecond) - T0,
+    meck:unload(ra_log_wal),
+    Sink ! stop,
+    ?assertEqual({0, 0}, ra_log:last_written(Log)),
+    ?assert(Elapsed < 10000),
     ra_log:close(Log),
     ok.
 
