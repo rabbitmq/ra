@@ -1709,6 +1709,17 @@ handle_receive_snapshot(#install_snapshot_rpc{term = Term,
             %% abort the snapshot, and revert to follower
             State = abort_receive(State0),
             {follower, State, [{next_event, Rpc}]};
+        _ when SnapIndex =/= AcceptingSnapIdx ->
+            ?DEBUG("~ts: receiving snapshot at index ~b saw a chunk of the "
+                   "snapshot at index ~b, phase ~s, restarting snapshot "
+                   "receive phase",
+                   [LogId, AcceptingSnapIdx, SnapIndex, ChunkFlag]),
+            %% the leader stopped sending the snapshot this follower is
+            %% receiving and sends another one, which need not begin with an
+            %% init phase: abort, and revert to follower as for an
+            %% unexpected init phase
+            State = abort_receive(State0),
+            {follower, State, [{next_event, Rpc}]};
         pre when is_list(ChunkOrEntries) ->
             ?assert(SnapIndex == AcceptingSnapIdx),
             % ?DEBUG("~ts: receiving snapshot chunk pre first index ~b snap index ~b, term ~b",

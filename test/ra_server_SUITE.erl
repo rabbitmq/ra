@@ -89,6 +89,7 @@ all() ->
      leader_receives_install_snapshot_rpc,
      follower_installs_snapshot,
      follower_installs_snapshot_with_pre,
+     receive_snapshot_chunk_of_another_snapshot,
      follower_aborts_snapshot_with_pre,
      follower_restarts_snapshot_during_pre_phase,
      follower_ignores_installs_snapshot_with_higher_machine_version,
@@ -3129,6 +3130,36 @@ follower_installs_snapshot(_Config) ->
      [{reply, #install_snapshot_result{}}]} =
         ra_server:handle_receive_snapshot(ISRpc, FState1),
 
+    ok.
+
+%% A snapshot sent in chunks is interrupted, and the leader sends a newer one
+%% that starts with chunk 1 of phase next, with no init: the follower, still
+%% receiving the first, drops it and starts receiving the new one, as it does
+%% on an unexpected init.
+receive_snapshot_chunk_of_another_snapshot(_Config) ->
+    N1 = ?N1, N2 = ?N2, N3 = ?N3,
+    #{N3 := {_, State = #{cluster := Config}, _}} =
+        init_servers([N1, N2, N3], {module, ra_queue, #{}}),
+    LastTerm = 1, % snapshot term
+    Term = 2, % leader term
+    Idx = 3,
+    meck:expect(ra_snapshot, accepting, fun (_) -> {Idx, Term} end),
+    meck:expect(ra_snapshot, accept_chunk, fun (_, _, S) -> S end),
+    ISRpc = #install_snapshot_rpc{term = Term, leader_id = N1,
+                                  meta = snap_meta(Idx, LastTerm, Config),
+                                  chunk_state = {1, next},
+                                  data = <<"chunk 1">>},
+    {receive_snapshot, State1,
+     [{next_event, ISRpc}, {record_leader_msg, _}]} =
+        ra_server:handle_follower(ISRpc, State#{current_term => Term}),
+    {receive_snapshot, State2, [{reply, _}]} =
+        ra_server:handle_receive_snapshot(ISRpc, State1),
+    %% chunk 1 of a newer snapshot
+    ISRpcNew = ISRpc#install_snapshot_rpc{meta = snap_meta(Idx + 2, LastTerm,
+                                                           Config)},
+    {follower, State3, [{next_event, ISRpcNew}]} =
+        ra_server:handle_receive_snapshot(ISRpcNew, State2),
+    ?assertNot(maps:is_key(snapshot_phase, State3)),
     ok.
 
 follower_installs_snapshot_with_pre(_Config) ->
