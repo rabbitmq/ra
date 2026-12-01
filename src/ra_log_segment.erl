@@ -44,6 +44,13 @@
 -define(HEADER_SIZE, (4 + (16 div 8) + (16 div 8))).
 -define(INDEX_RECORD_SIZE_V1, ((2 * 64 + 3 * 32) div 8)).
 -define(INDEX_RECORD_SIZE_V2, ((3 * 64 + 2 * 32) div 8)).
+%% An index record whose write was cut short (a full disk): its index and
+%% term are written, its data offset or length still zero. Every entry has
+%% data, after the header and the index (Bin, the whole index region read
+%% from the file, or as much of it as the file holds). Read as the end of
+%% the index, like a record never written: taken as an entry, its offset
+%% made the next entry overwrite the header.
+-define(TORN(Offset, Length, Bin), (Length =:= 0 orelse Offset < ?HEADER_SIZE + byte_size(Bin))).
 -define(BLOCK_SIZE, 4096). %% assumed block size
 -define(READ_AHEAD_B, (?BLOCK_SIZE * 16)). %% some multiple of common block sizes
 
@@ -1048,6 +1055,8 @@ scan_index_binary(Version, Bin, DataOffset) ->
 
 scan_index_binary_loop(Fmt, Bin, ByteOffset, Num, LastIdx, DataOffset, Range) ->
     case decode_index_record(Fmt, Bin, ByteOffset) of
+        {ok, {_, _, EntryOffset, Length, _}} when ?TORN(EntryOffset, Length, Bin) ->
+            {ok, Num, DataOffset, Range};
         eof ->
             {ok, Num, DataOffset, Range};
         {ok, {Idx, _Term, EntryOffset, Length, _Crc}} ->
@@ -1138,6 +1147,8 @@ parse_index_data(Version, Data, DataOffset) ->
 
 parse_index_data_loop(Fmt, Bin, ByteOffset, Num, LastIdx, DataOffset, Range, Index) ->
     case decode_index_record(Fmt, Bin, ByteOffset) of
+        {ok, {_, _, Offset, Length, _}} when ?TORN(Offset, Length, Bin) ->
+            {Num, DataOffset, Range, Index};
         eof ->
             % end of data or partially written index
             {Num, DataOffset, Range, Index};
@@ -1179,6 +1190,8 @@ parse_index_info(Version, Data, DataOffset, LiveSeq) ->
 parse_index_info_loop(Fmt, Bin, ByteOffset, Num, LastIdx, DataOffset, Range,
                       LiveSize, Cur0, Live) ->
     case decode_index_record(Fmt, Bin, ByteOffset) of
+        {ok, {_, _, Offset, Length, _}} when ?TORN(Offset, Length, Bin) ->
+            {Num, DataOffset, Range, LiveSize};
         eof ->
             %% End of data or partially written index
             {Num, DataOffset, Range, LiveSize};
