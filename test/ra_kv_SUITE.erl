@@ -6,6 +6,8 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
+-include("src/ra.hrl").
+
 -define(SYS, default).
 
 %%%===================================================================
@@ -24,7 +26,9 @@ all_tests() ->
      delete_key,
      snapshot_replication,
      snapshot_replication_interrupted,
-     snapshot_replication_with_many_live_indexes
+     snapshot_replication_with_many_live_indexes,
+     live_indexes_are_read_in_growing_batches,
+     live_entry_batches_shrink_after_large_entries
     ].
 
 groups() ->
@@ -316,9 +320,6 @@ snapshot_replication_with_many_live_indexes(_Config) ->
                                      #{members => Members}),
     ra:transfer_leadership(KvId, KvId),
 
-    %% Write 50 unique keys to create 50 live indexes.
-    %% This will require 4 chunks (50 / 16 = 3.125, rounded up to 4)
-    %% which exercises the pipelining code path.
     NumKeys = 50,
     [begin
          Key = <<"key_", (integer_to_binary(I))/binary>>,
@@ -347,10 +348,6 @@ snapshot_replication_with_many_live_indexes(_Config) ->
     {ok, #{machine := #{live_indexes := LiveIndexes}}, _} = ra:member_overview(KvId),
     ?assertEqual(NumKeys, length(LiveIndexes)),
 
-    %% Add a new member - this triggers snapshot replication
-    %% The leader will send the snapshot with all 50 live indexes,
-    %% which will be chunked into 4 batches of 16, 16, 16, 2 entries.
-    %% This exercises the pipelined async read path in send_pre_snapshot_entries.
     KvId3 = {Kv3, node()},
     ok = ra_kv:add_member(?SYS, KvId3, KvId),
     KvId3Pid = whereis(Kv3),
@@ -375,3 +372,103 @@ snapshot_replication_with_many_live_indexes(_Config) ->
 
     ra:delete_cluster([KvId, {Kv2, node()}, KvId3]),
     ok.
+
+live_indexes_are_read_in_growing_batches(_Config) ->
+    Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
+    Members = [{Kv1, node()}, {Kv2, node()}],
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                     #{members => Members}),
+    {ok, _, KvId} = ra:members(hd(Members)),
+    NumKeys = 2000,
+    [{ok, #{}} = ra_kv:put(KvId, <<"key_", (integer_to_binary(I))/binary>>, I, 5000)
+     || I <- lists:seq(1, NumKeys)],
+    ok = ra:aux_command(KvId, take_snapshot),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{snapshot_index := SnapIdx,
+                                   last_index := LastIdx}}, _} =
+                       ra:member_overview(KvId),
+                   SnapIdx == LastIdx
+           end, 100, 100),
+    {ok, #{machine := #{live_indexes := LiveIndexes}}, _} = ra:member_overview(KvId),
+
+    Pid = whereis(element(1, KvId)),
+    Session = trace:session_create(?FUNCTION_NAME, self(), []),
+    KvId3 = {Kv3, node()},
+    try
+        MFA = {ra_server_proc, read_entries0, 3},
+        1 = trace:function(Session, MFA, true, [call_time]),
+        1 = trace:process(Session, Pid, true, [call]),
+        ok = add_and_catch_up(KvId, KvId3),
+        %% After 16, 32 and 64 entries, reads are capped at 128.
+        ?assertMatch({call_time, [{Pid, 18, _, _}]}, trace:info(Session, MFA, call_time))
+    after
+        trace:session_destroy(Session)
+    end,
+
+    {ok, {Reads3, _}} = ra_server_proc:read_entries(KvId3, LiveIndexes,
+                                                     undefined, 5000),
+    ?assertEqual(NumKeys, map_size(Reads3)),
+    ra:delete_cluster([KvId3 | Members]),
+    ok.
+
+live_entry_batches_shrink_after_large_entries(_Config) ->
+    KvId = {?KV(1), node()},
+    KvId3 = {?KV(3), node()},
+    Members = [KvId, {?KV(2), node()}],
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME, #{members => Members}),
+    #{snapshot_chunk_size := Limit} = ra_system:fetch(?SYS),
+    Large = binary:copy(<<1>>, Limit div 16),
+    Values = lists:duplicate(112, small) ++ lists:duplicate(240, Large),
+    Put = fun (I, V) ->
+                  {ok, #{}} = ra_kv:put(KvId, integer_to_binary(I), V, 5000)
+          end,
+    [Put(I, V) || {I, V} <- lists:enumerate(Values)],
+    ra_log_wal:force_roll_over(ra_log_wal),
+    ra_log_wal:last_writer_seq(ra_log_wal, <<>>),
+    ra_log_segment_writer:await(ra_log_segment_writer),
+    %% Repeat the same size transition in the mem table.
+    [Put(I, V) || {I, V} <- lists:enumerate(length(Values) + 1, Values)],
+    {ok, _, Leader} = ra:members(KvId),
+    ok = ra:aux_command(Leader, take_snapshot),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{snapshot_index := S, last_index := L}}, _} =
+                       ra:member_overview(Leader),
+                   S == L
+           end, 100, 100),
+    Session = trace:session_create(?FUNCTION_NAME, self(), []),
+    try
+        Rpc = #install_snapshot_rpc{chunk_state = {0, pre}, data = '$1', _ = '_'},
+        1 = trace:function(Session, {gen_statem, call, 3},
+                           [{[KvId3, Rpc, '_'], [], [{message, {length, '$1'}}]}], []),
+        1 = trace:process(Session, whereis(element(1, Leader)), true,
+                          [call, arity, set_on_spawn]),
+        ok = add_and_catch_up(Leader, KvId3),
+        Ref = trace:delivered(Session, all),
+        receive {trace_delivered, all, Ref} -> ok end,
+        %% Each run starts with 112 small entries, then 240 large ones.
+        Run = [16, 32, 64, 128, 64, 32, 16],
+        ?assertEqual(Run ++ Run, chunk_sizes([]))
+    after
+        trace:session_destroy(Session),
+        ra:delete_cluster([KvId3 | Members])
+    end.
+
+chunk_sizes(Acc) ->
+    receive
+        {trace, _, call, {gen_statem, call, 3}, Count} ->
+            chunk_sizes([Count | Acc])
+    after 0 ->
+        lists:reverse(Acc)
+    end.
+
+add_and_catch_up(KvId, KvId3) ->
+    ok = ra_kv:add_member(?SYS, KvId3, KvId),
+    {ok, #{log := #{last_index := Kv1LastIndex}}, _} = ra:member_overview(KvId),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{last_index := LastIdx}}, _} =
+                       ra:member_overview(KvId3),
+                   Kv1LastIndex == LastIdx
+           end, 100, 100).
