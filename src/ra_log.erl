@@ -1670,16 +1670,28 @@ wal_write_batch(#?MODULE{cfg = #cfg{uid = UId,
 maybe_append_first_entry(#?MODULE{range = undefined,
                                   current_snapshot = undefined} = State0) ->
     State1 = append({0, 0, undefined}, State0),
-    receive
-        {ra_log_event, {written, 0, [0]} = Evt} ->
-            State2 = State1#?MODULE{range = ra_range:new(0)},
-            {State, _Effs} = handle_event(Evt, State2),
-            State
-    after 60000 ->
-              exit({?FUNCTION_NAME, timeout})
-    end;
+    Deadline = erlang:monotonic_time(millisecond) + 60000,
+    await_first_entry(State1#?MODULE{range = ra_range:new(0)}, Deadline);
 maybe_append_first_entry(State) ->
     State.
+
+%% Every log event is handled while the first entry is pending, not only its
+%% written event: a WAL that crashed after writing it recovers it into a
+%% segment and sends a segments event, and the written event never comes.
+await_first_entry(#?MODULE{pending = Pend} = State0, Deadline) ->
+    case ra_seq:length(Pend) of
+        0 ->
+            State0;
+        _ ->
+            Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+            receive
+                {ra_log_event, Evt} ->
+                    {State, _Effs} = handle_event(Evt, State0),
+                    await_first_entry(State, Deadline)
+            after Timeout ->
+                      exit({maybe_append_first_entry, timeout})
+            end
+    end.
 
 resend_from(Idx, #?MODULE{cfg = #cfg{uid = UId}} = State0) ->
     %% the wal will always request the next sequential
