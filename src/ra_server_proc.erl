@@ -997,6 +997,10 @@ receive_snapshot(cast, {command, _Priority,
                  State) ->
     _ = reject_command(Pid, Corr, State),
     {keep_state, State, []};
+receive_snapshot({call, From}, trigger_election, State) ->
+    %% answered as in every other state; no election while a leader is
+    %% sending this server a snapshot
+    {keep_state, State, [{reply, From, ok}]};
 receive_snapshot({call, From}, ping, State) ->
     {keep_state, State, [{reply, From, {pong, receive_snapshot}}]};
 receive_snapshot(EventType, Msg, State00) ->
