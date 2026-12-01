@@ -69,6 +69,10 @@
 -define(DEFAULT_AWAIT_CONDITION_TIMEOUT, 30000).
 %% Utilisation average calculations are all in μs.
 -define(INSTALL_SNAP_RPC_TIMEOUT, 120 * 1000).
+%% Bounds on the number of entries read per batch when sending the live
+%% entries that precede a snapshot.
+-define(MIN_PRE_SNAPSHOT_BATCH, 16).
+-define(MAX_PRE_SNAPSHOT_BATCH, 128).
 
 -define(HANDLE_EFFECTS(Effects, EvtType, State0),
         handle_effects(?FUNCTION_NAME, Effects, EvtType, State0)).
@@ -2195,6 +2199,7 @@ send_snapshots(Id, Term, {_, ToNode} = To, ChunkSize,
                                    [LogId, ra_seq:length(Indexes),
                                     ra_seq:range(Indexes), To]),
                             try send_pre_snapshot_entries(Id, To, RPC, Indexes,
+                                                          ChunkSize,
                                                           InstallTimeout,
                                                           undefined) of
                                 MaybeFlru ->
@@ -2251,8 +2256,13 @@ send_snapshot_chunks(RPC0, To, ReadState0, Num, ChunkSize,
 %% This overlaps reading the next chunk with sending the current chunk
 %% to reduce blocking time. Uses lazy chunking to avoid expanding
 %% the entire sequence upfront.
-send_pre_snapshot_entries(Id, To, RPC, Indexes, InstallTimeout, Flru0) ->
-    case ra_seq:list_chunk(16, Indexes) of
+%%
+%% Every read is a call to the leader, which can take tens of milliseconds
+%% under load, so the batch size grows while the entries read are small
+%% compared to the snapshot chunk size. Cap the count because the next
+%% batch can contain much larger entries than the one just measured.
+send_pre_snapshot_entries(Id, To, RPC, Indexes, ChunkSize, InstallTimeout, Flru0) ->
+    case ra_seq:list_chunk(?MIN_PRE_SNAPSHOT_BATCH, Indexes) of
         end_of_seq ->
             Flru0;
         {FirstIs, SeqIter} ->
@@ -2261,12 +2271,16 @@ send_pre_snapshot_entries(Id, To, RPC, Indexes, InstallTimeout, Flru0) ->
                                                                infinity),
             Ents = [map_get(I, Ents0) || I <- FirstIs],
             send_pre_snapshot_entries0(Id, To, RPC, SeqIter, Ents,
+                                       ?MIN_PRE_SNAPSHOT_BATCH, ChunkSize,
                                        InstallTimeout, Flru1)
     end.
 
-send_pre_snapshot_entries0(Id, To, RPC, SeqIter, CurrentEnts,
-                           InstallTimeout, Flru0) ->
-    case ra_seq:list_chunk(16, SeqIter) of
+send_pre_snapshot_entries0(Id, To, RPC, SeqIter, CurrentEnts, BatchSize0,
+                           ChunkSize, InstallTimeout, Flru0) ->
+    BatchSize = pre_snapshot_batch_size(BatchSize0,
+                                        erlang:external_size(CurrentEnts),
+                                        ChunkSize),
+    case ra_seq:list_chunk(BatchSize, SeqIter) of
         end_of_seq ->
             %% Last chunk: just send it, no more reads to start
             RPC1 = RPC#install_snapshot_rpc{chunk_state = {0, pre},
@@ -2302,8 +2316,16 @@ send_pre_snapshot_entries0(Id, To, RPC, SeqIter, CurrentEnts,
                                                         index_mode => binary}),
             NextEnts = [map_get(I, Reads) || I <- NextIs],
             send_pre_snapshot_entries0(Id, To, RPC, NextSeqIter, NextEnts,
-                                       InstallTimeout, Flru1)
+                                       BatchSize, ChunkSize, InstallTimeout,
+                                       Flru1)
     end.
+
+pre_snapshot_batch_size(Size, Bytes, ChunkSize) when Bytes < ChunkSize div 2 ->
+    min(Size * 2, ?MAX_PRE_SNAPSHOT_BATCH);
+pre_snapshot_batch_size(Size, Bytes, ChunkSize) when Bytes > ChunkSize ->
+    max(Size div 2, ?MIN_PRE_SNAPSHOT_BATCH);
+pre_snapshot_batch_size(Size, _Bytes, _ChunkSize) ->
+    Size.
 
 maybe_evict_flru(undefined) ->
     ok;
