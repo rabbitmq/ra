@@ -32,7 +32,8 @@ all_tests() ->
      basics,
      persistence,
      unregister_replaced_name,
-     unregister_name_by_key
+     unregister_name_by_key,
+     registration_is_durable
     ].
 
 groups() ->
@@ -55,6 +56,12 @@ init_per_group(_Group, Config) ->
 end_per_group(_Group, _Config) ->
     ok.
 
+init_per_testcase(registration_is_durable = TestCase, Config) ->
+    %% a names.dets of its own: no earlier change pending in dets
+    Dir = filename:join(?config(priv_dir, Config), TestCase),
+    Cfg = ra_system:default_config(),
+    ra_system:store(Cfg#{data_dir => Dir}),
+    [{dir, Dir} | Config];
 init_per_testcase(_TestCase, Config) ->
     Config.
 
@@ -125,6 +132,22 @@ unregister_replaced_name(_Config) ->
     UId = ra_directory:unregister_name(?SYS, UId),
     ?assertEqual(UId2, ra_directory:uid_of(?SYS, test3)),
     ?assertEqual(test3, ra_directory:name_of(?SYS, UId2)),
+    ok.
+
+registration_is_durable(Config) ->
+    Dir = ?config(dir, Config),
+    ok = ra_directory:init(?SYS),
+    UId = atom_to_binary(?FUNCTION_NAME),
+    ok = ra_directory:register_name(?SYS, UId, self(), undefined, test5,
+                                    <<"name">>),
+    %% what the file holds if the node stops now, without a clean shutdown:
+    %% a copy, opened as the directory is on the next start
+    Copy = filename:join(Dir, "names_copy.dets"),
+    {ok, _} = file:copy(filename:join(Dir, "names.dets"), Copy),
+    {ok, Tbl} = dets:open_file(names_copy, [{file, Copy}]),
+    Found = dets:lookup(Tbl, test5),
+    ok = dets:close(Tbl),
+    ?assertEqual([{test5, UId}], Found),
     ok.
 
 unregister_name_by_key(_Config) ->
