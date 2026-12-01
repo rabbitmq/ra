@@ -79,6 +79,7 @@ all_tests() ->
      snapshot_installation,
      snapshot_installation_with_call_crash,
      snapshot_installation_target_already_has_snapshot,
+     trigger_election_during_snapshot_installation,
      add_member,
      queue_example,
      ramp_up_and_ramp_down,
@@ -1583,6 +1584,45 @@ snapshot_installation_target_already_has_snapshot(Config) ->
                       {ok, {N3Idx, _}, _} = ra:local_query(N3, fun ra_lib:id/1),
                       (N1Idx == N2Idx) and (N1Idx == N3Idx)
               end, 200)),
+    ok.
+
+trigger_election_during_snapshot_installation(Config) ->
+    %% trigger_election is answered in every state, receive_snapshot included
+    N1 = nth_server_name(Config, 1),
+    N2 = nth_server_name(Config, 2),
+    N3 = nth_server_name(Config, 3),
+    Name = ?config(test_name, Config),
+    Servers = [N1, N2, N3],
+    Mac = {module, ra_queue, #{}},
+    {ok, [Leader0, _, Down], []} = ra:start_cluster(default, Name, Mac, Servers),
+    ok = ra:stop_server(?SYS, Down),
+    {ok, _, Leader} = ra:members(Leader0),
+    %% process enough commands to trigger a snapshot on the leader
+    [begin
+         ok = ra:pipeline_command(Leader, {enq, N}, no_correlation, normal),
+         ok = ra:pipeline_command(Leader, deq, no_correlation, normal)
+     end || N <- lists:seq(1, 2500)],
+    {ok, _, _} = ra:process_command(Leader, deq),
+
+    meck:new(ra_server, [passthrough]),
+    %% the target stays in receive_snapshot: the chunks it receives there are
+    %% dropped, so the installation never completes
+    meck:expect(ra_server, handle_receive_snapshot,
+                fun (#install_snapshot_rpc{}, State) ->
+                        {receive_snapshot, State, []};
+                    (A, B) ->
+                        meck:passthrough([A, B])
+                end),
+    %% catchup will send a snapshot
+    ok = ra:restart_server(?SYS, Down),
+    {DownName, _} = Down,
+    ?assert(try_n_times(
+              fun () ->
+                      [receive_snapshot] ==
+                          [element(2, T) || T <- ets:lookup(ra_state, DownName)]
+              end, 100)),
+    ?assertEqual(ok, ra:trigger_election(Down, 5000)),
+    meck:unload(ra_server),
     ok.
 
 try_n_times(_Fun, 0) ->
