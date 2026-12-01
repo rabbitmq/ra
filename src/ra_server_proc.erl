@@ -336,6 +336,11 @@ do_init(#{id := Id,
     process_flag(trap_exit, true),
     #{names := Names} = SysConf =
         maps:get(system_config, Config0, ra_system:default_config()),
+    %% The config goes to disk before the name is registered. Registered
+    %% first, a server whose log init failed (a disk error) was registered
+    %% with no config, and could be neither restarted (restart_server read
+    %% no config: enoent) nor started again (start_server: not_new).
+    ok = write_config(Config0, SysConf),
     %% We need to register _before_ log is initialised as log init writes
     %% index 0 and mem tables may be cleared up if a member is not registered.
     %% Registering before creating the state kept by name (the ra_state row
@@ -2048,14 +2053,25 @@ config_defaults(ServerId, MetricLabels) ->
                   C ->
                       C
               end,
+    (static_config_defaults())#{counter => Counter,
+                                system_config => ra_system:default_config()}.
+
+static_config_defaults() ->
     #{broadcast_time => ?DEFAULT_BROADCAST_TIME,
       tick_timeout => ?TICK_INTERVAL_MS,
       install_snap_rpc_timeout => ?INSTALL_SNAP_RPC_TIMEOUT,
       await_condition_timeout => ?DEFAULT_AWAIT_CONDITION_TIMEOUT,
-      initial_members => [],
-      counter => Counter,
-      system_config => ra_system:default_config()
-     }.
+      initial_members => []}.
+
+%% only write config if it is different from what is already on disk; the
+%% same map as the server runs with, but for the counter, which is created
+%% once the name is registered (ra_log:write_config/2 leaves it out)
+write_config(#{has_changed := false}, _SysConf) ->
+    ok;
+write_config(#{uid := UId} = Config0, #{data_dir := DataDir}) ->
+    Dir = filename:join(DataDir, UId),
+    ok = ra_lib:make_dir(Dir),
+    ra_log:write_config(maps:merge(static_config_defaults(), Config0), Dir).
 
 maybe_redirect(From, Msg, #state{pending_commands = Pending,
                                  leader_monitor = LeaderMon} = State) ->

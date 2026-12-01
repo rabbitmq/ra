@@ -1546,8 +1546,10 @@ overview(#?MODULE{range = Range,
       num_pending => ra_seq:length(Pend)
      }.
 
--spec write_config(ra_server:config(), state()) -> ok.
-write_config(Config0, #?MODULE{cfg = #cfg{directory = Dir}}) ->
+-spec write_config(ra_server:config(), state() | file:filename_all()) -> ok.
+write_config(Config, #?MODULE{cfg = #cfg{directory = Dir}}) ->
+    write_config(Config, Dir);
+write_config(Config0, Dir) ->
     ConfigPath = filename:join(Dir, <<"config">>),
     TmpConfigPath = filename:join(Dir, <<"config.tmp">>),
     % clean config of potentially unserialisable data
