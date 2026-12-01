@@ -33,20 +33,9 @@ start_link() ->
 %%%===================================================================
 
 init([]) ->
-    TableFlags =  [named_table,
-                   {read_concurrency, true},
-                   {write_concurrency, true},
-                   public],
-    _ = ets:new(ra_log_metrics, [set | TableFlags]),
+    %% ra_log_metrics, ra_leaderboard and ra_log_snapshot_state are created by
+    %% ra_sup, so that they outlive a restart of this process.
     ok = ra_counters:init(),
-    ok = ra_leaderboard:init(),
-
-    %% Table for ra processes to record their current snapshot index so that
-    %% other processes such as the segment writer can use this value to skip
-    %% stale records and avoid flushing unnecessary data to disk.
-    %% This is written from the ra process so will need write_concurrency.
-    %% {RaUId, ra_index()}
-    _ = ets:new(ra_log_snapshot_state, [set | TableFlags]),
     {ok, #state{}}.
 
 handle_call(_, _From, State) ->

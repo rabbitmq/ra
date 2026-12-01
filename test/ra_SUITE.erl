@@ -38,6 +38,7 @@ all_tests() ->
      delete_server_keeps_replacement,
      delete_server_keeps_starting_replacement_state,
      delete_server_clears_leaderboard,
+     metrics_ets_restart_keeps_tables,
      start_cluster_when_member_exits,
      start_cluster_election_timeout,
      start_cluster_timeout_members_exist,
@@ -280,6 +281,31 @@ delete_server_clears_leaderboard(Config) ->
     ok = ra_leaderboard:record(ClusterName, N1, [N1]),
     ok = ra:force_delete_server(default, N1),
     ?assertEqual(undefined, ra_leaderboard:lookup_leader(ClusterName)),
+    ok.
+
+metrics_ets_restart_keeps_tables(Config) ->
+    Name = ?config(test_name, Config),
+    N1 = nth_server_name(Config, 1),
+    ok = ra:start_server(default, Name, N1, add_machine(), []),
+    ok = ra:trigger_election(N1),
+    {ok, 5, _} = ra:process_command(N1, 5, 2000),
+    ?assertEqual(N1, ra_leaderboard:lookup_leader(Name)),
+    Old = whereis(ra_metrics_ets),
+    Ref = erlang:monitor(process, Old),
+    exit(Old, kill),
+    receive {'DOWN', Ref, process, Old, killed} -> ok end,
+    await_condition(
+      fun() ->
+              case whereis(ra_metrics_ets) of
+                  Pid when is_pid(Pid) -> Pid =/= Old;
+                  undefined -> false
+              end
+      end, 20),
+    %% the WAL still finds ra_log_snapshot_state: the command does not time out
+    {ok, 10, _} = ra:process_command(N1, 5, 2000),
+    %% and the leaderboard still names the leader, with no leader change
+    ?assertEqual(N1, ra_leaderboard:lookup_leader(Name)),
+    terminate_cluster([N1]),
     ok.
 
 start_cluster_when_member_exits(Config) ->
