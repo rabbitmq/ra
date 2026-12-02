@@ -56,6 +56,12 @@ all_tests() ->
      indexes_backward_compat,
      %% corrupt indexes recovery
      init_recover_corrupt_indexes,
+     init_recover_missing_indexes,
+     init_recover_missing_indexes_no_live_indexes_callback,
+     empty_live_indexes_are_written,
+     live_indexes_written_when_prepare_changes_state,
+     promote_checkpoint_missing_indexes,
+     promote_checkpoint_corrupt_indexes,
      %% recovery checkpoint tests
      recovery_checkpoint_write_and_recover,
      recovery_checkpoint_deleted_when_snapshot_overtakes,
@@ -715,6 +721,140 @@ init_recover_corrupt_indexes(Config) ->
         meck:unload(MockMod)
     end,
     ok.
+
+init_recover_missing_indexes(Config) ->
+    UId = ?config(uid, Config),
+    Live = [15, 10, 5],
+    with_live_indexes_machine(
+      fun (Machine) ->
+              State0 = init_state(Config, Machine),
+              SnapPath = write_snapshot(55, 2, {state, Live}, snapshot,
+                                        State0, Machine),
+              ok = file:delete(filename:join(SnapPath, <<"indexes">>)),
+              State = init_state(Config, Machine),
+              {55, 2} = ra_snapshot:current(State),
+              ?assertEqual(Live, ra_log_snapshot_state:live_indexes(
+                                   ra_log_snapshot_state, UId)),
+              ?assertEqual({ok, Live}, ra_snapshot:indexes(SnapPath))
+      end).
+
+init_recover_missing_indexes_no_live_indexes_callback(Config) ->
+    UId = ?config(uid, Config),
+    MockMod = ra_no_live_idx_test_machine,
+    meck:new(MockMod, [non_strict]),
+    meck:expect(MockMod, version, fun () -> 1 end),
+    meck:expect(MockMod, which_module, fun (_) -> MockMod end),
+    Machine = {machine, MockMod, #{}},
+    try
+        State0 = init_state(Config, Machine),
+        SnapPath = write_snapshot(55, 2, ?FUNCTION_NAME, snapshot, State0,
+                                  Machine),
+        ok = file:delete(filename:join(SnapPath, <<"indexes">>)),
+        meck:new(ra_log_snapshot, [passthrough]),
+        try
+            State = init_state(Config, Machine),
+            {55, 2} = ra_snapshot:current(State),
+            %% validate/1 recovers internally, so only a rebuild would
+            %% call recover/1 through the module
+            ?assertEqual(0, meck:num_calls(ra_log_snapshot, recover, '_'))
+        after
+            meck:unload(ra_log_snapshot)
+        end,
+        ?assertEqual([], ra_log_snapshot_state:live_indexes(
+                           ra_log_snapshot_state, UId)),
+        ?assertEqual({ok, []}, ra_snapshot:indexes(SnapPath))
+    after
+        meck:unload(MockMod)
+    end.
+
+empty_live_indexes_are_written(Config) ->
+    State0 = init_state(Config),
+    SnapPath = write_snapshot(55, 2, ?FUNCTION_NAME, snapshot, State0,
+                              {machine, ?MACMOD, #{}}),
+    ?assertEqual({ok, []}, ra_snapshot:indexes(SnapPath)),
+    ?assert(filelib:is_regular(filename:join(SnapPath, <<"indexes">>))).
+
+live_indexes_written_when_prepare_changes_state(Config) ->
+    Live = [15, 10, 5],
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, prepare,
+                fun (_Idx, MacState) -> {prepared, MacState} end),
+    try
+        with_live_indexes_machine(
+          fun (Machine) ->
+                  State0 = init_state(Config, Machine),
+                  SnapPath = write_snapshot(55, 2, {state, Live}, snapshot,
+                                            State0, Machine),
+                  ?assertEqual({ok, Live}, ra_snapshot:indexes(SnapPath))
+          end)
+    after
+        meck:unload(ra_log_snapshot)
+    end.
+
+promote_checkpoint_missing_indexes(Config) ->
+    promote_checkpoint_bad_indexes(
+      Config, fun (File) -> ok = file:delete(File) end).
+
+promote_checkpoint_corrupt_indexes(Config) ->
+    promote_checkpoint_bad_indexes(
+      Config, fun (File) -> ok = file:write_file(File, <<>>) end).
+
+promote_checkpoint_bad_indexes(Config, BreakFun) ->
+    UId = ?config(uid, Config),
+    Live = [15, 10, 5],
+    with_live_indexes_machine(
+      fun (Machine) ->
+              State0 = init_state(Config, Machine),
+              CPPath = write_snapshot(55, 2, {state, Live}, checkpoint,
+                                      State0, Machine),
+              BreakFun(filename:join(CPPath, <<"indexes">>)),
+              %% re-init to pick up the checkpoint from disk
+              State1 = init_state(Config, Machine),
+              {55, 2} = ra_snapshot:latest_checkpoint(State1),
+              {true, State2, [{bg_work, Fun, _}]} =
+                  ra_snapshot:promote_checkpoint(55, State1),
+              Fun(),
+              receive
+                  {ra_log_event,
+                   {snapshot_written, {55, 2} = IdxTerm, Indexes,
+                    snapshot, Size, _}} ->
+                      ?assertEqual(Live, Indexes),
+                      _ = ra_snapshot:complete_snapshot(IdxTerm, snapshot,
+                                                        Indexes, Size, State2),
+                      ?assertEqual(Live, ra_log_snapshot_state:live_indexes(
+                                           ra_log_snapshot_state, UId))
+              after 1000 ->
+                        error(snapshot_event_timeout)
+              end
+      end).
+
+with_live_indexes_machine(Fun) ->
+    MockMod = ra_live_idx_test_machine,
+    meck:new(MockMod, [non_strict]),
+    meck:expect(MockMod, version, fun () -> 1 end),
+    meck:expect(MockMod, which_module, fun (_) -> MockMod end),
+    meck:expect(MockMod, live_indexes, fun ({state, Idxs}) -> Idxs end),
+    try
+        Fun({machine, MockMod, #{}})
+    after
+        meck:unload(MockMod)
+    end.
+
+write_snapshot(Idx, Term, MacState, Kind, State0, {machine, MacMod, _}) ->
+    {State1, [{bg_work, Fun, _}]} =
+        ra_snapshot:begin_snapshot(meta(Idx, Term, [node()]), MacMod,
+                                   MacState, Kind, State0),
+    Fun(),
+    receive
+        {ra_log_event,
+         {snapshot_written, {Idx, Term} = IdxTerm, Indexes, Kind, Size, _}} ->
+            _ = ra_snapshot:complete_snapshot(IdxTerm, Kind, Indexes, Size,
+                                              State1)
+    after 1000 ->
+              error(snapshot_event_timeout)
+    end,
+    ra_snapshot:make_snapshot_dir(ra_snapshot:directory(State1, Kind),
+                                  Idx, Term).
 
 %% Test writing and recovering from a recovery checkpoint
 recovery_checkpoint_write_and_recover(Config) ->
