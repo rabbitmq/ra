@@ -58,7 +58,6 @@ all_tests() ->
      init_recover_corrupt_indexes,
      init_recover_missing_indexes,
      init_recover_missing_indexes_no_live_indexes_callback,
-     empty_live_indexes_are_written,
      live_indexes_written_when_prepare_changes_state,
      promote_checkpoint_missing_indexes,
      promote_checkpoint_corrupt_indexes,
@@ -749,7 +748,8 @@ init_recover_missing_indexes_no_live_indexes_callback(Config) ->
         State0 = init_state(Config, Machine),
         SnapPath = write_snapshot(55, 2, ?FUNCTION_NAME, snapshot, State0,
                                   Machine),
-        ok = file:delete(filename:join(SnapPath, <<"indexes">>)),
+        %% no indexes file is written when there are no live indexes
+        ?assertEqual({error, enoent}, ra_snapshot:indexes(SnapPath)),
         meck:new(ra_log_snapshot, [passthrough]),
         try
             State = init_state(Config, Machine),
@@ -762,17 +762,11 @@ init_recover_missing_indexes_no_live_indexes_callback(Config) ->
         end,
         ?assertEqual([], ra_log_snapshot_state:live_indexes(
                            ra_log_snapshot_state, UId)),
-        ?assertEqual({ok, []}, ra_snapshot:indexes(SnapPath))
+        %% a missing file is the normal state for such machines
+        ?assertEqual({error, enoent}, ra_snapshot:indexes(SnapPath))
     after
         meck:unload(MockMod)
     end.
-
-empty_live_indexes_are_written(Config) ->
-    State0 = init_state(Config),
-    SnapPath = write_snapshot(55, 2, ?FUNCTION_NAME, snapshot, State0,
-                              {machine, ?MACMOD, #{}}),
-    ?assertEqual({ok, []}, ra_snapshot:indexes(SnapPath)),
-    ?assert(filelib:is_regular(filename:join(SnapPath, <<"indexes">>))).
 
 live_indexes_written_when_prepare_changes_state(Config) ->
     Live = [15, 10, 5],

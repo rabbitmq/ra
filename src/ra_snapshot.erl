@@ -312,35 +312,39 @@ find_snapshots(#?MODULE{uid = UId,
                           snapshot_size = SnapshotSize}
     end.
 
-%% A missing or invalid indexes file means the live indexes are unknown, not
-%% empty: assuming none would let compaction delete live entries.
+%% A missing indexes file is normal for snapshots of machines that do not
+%% implement live_indexes/1: the set is empty. For machines that do, a
+%% missing or invalid file means the live indexes are unknown and they are
+%% rebuilt from the snapshot, as assuming none would let compaction delete
+%% live entries.
+recover_indexes(_UId, _Module, undefined, _SnapDir, _Err) ->
+    %% no machine to ask for live indexes
+    [];
 recover_indexes(UId, Module, Machine, SnapDir, Err) ->
     {ok, #{machine_version := MacVer}} = Module:read_meta(SnapDir),
     MacMod = ra_machine:which_module(Machine, MacVer),
     %% function_exported/3 is false for a module that is not loaded yet
     {module, _} = code:ensure_loaded(MacMod),
     %% avoid recovering the full snapshot when the result can only be []
-    Idxs = case erlang:function_exported(MacMod, live_indexes, 1) of
-               true ->
-                   ?WARN("ra_snapshot: ~ts: indexes file missing or invalid "
-                         "(~w), recovering from snapshot",
-                         [UId, Err]),
-                   case Module:recover(SnapDir) of
-                       {ok, _, MacState} ->
-                           Live = ra_machine:live_indexes(MacMod, MacState),
-                           ?INFO("ra_snapshot: ~ts: indexes file recovered, "
-                                 "~b live indexes recovered from snapshot",
-                                 [UId, ra_seq:length(Live)]),
-                           Live;
-                       {error, RecoverErr} ->
-                           error({indexes_recovery_failed, SnapDir,
-                                  RecoverErr})
-                   end;
-               false ->
-                   []
-           end,
-    ok = write_indexes(SnapDir, Idxs),
-    Idxs.
+    case erlang:function_exported(MacMod, live_indexes, 1) of
+        true ->
+            ?WARN("ra_snapshot: ~ts: indexes file missing or invalid "
+                  "(~w), recovering from snapshot",
+                  [UId, Err]),
+            case Module:recover(SnapDir) of
+                {ok, _, MacState} ->
+                    Live = ra_machine:live_indexes(MacMod, MacState),
+                    ok = write_indexes(SnapDir, Live),
+                    ?INFO("ra_snapshot: ~ts: indexes file recovered, "
+                          "~b live indexes recovered from snapshot",
+                          [UId, ra_seq:length(Live)]),
+                    Live;
+                {error, RecoverErr} ->
+                    error({indexes_recovery_failed, SnapDir, RecoverErr})
+            end;
+        false ->
+            []
+    end.
 
 delete_snapshots(Dir, Snaps) ->
     Old = [filename:join(Dir, O) || O <- Snaps],
@@ -611,9 +615,11 @@ begin_snapshot(#{index := Idx,
                                 false ->
                                     LiveIndexes0
                             end,
-                        %% always written, even when empty, as a missing
-                        %% file means the live indexes are unknown
-                        ok = write_indexes(SnapDir, LiveIndexes),
+                        %% a missing file reads as no live indexes
+                        ok = case LiveIndexes of
+                                 [] -> ok;
+                                 _ -> write_indexes(SnapDir, LiveIndexes)
+                             end,
 
                         %% Snapshots must be fsync'd. Checkpoints skip fsync
                         %% and are synced later when promoted to snapshots.
