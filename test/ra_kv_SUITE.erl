@@ -24,7 +24,8 @@ all_tests() ->
      delete_key,
      snapshot_replication,
      snapshot_replication_interrupted,
-     snapshot_replication_with_many_live_indexes
+     snapshot_replication_with_many_live_indexes,
+     missing_indexes_file_after_restart
     ].
 
 groups() ->
@@ -62,6 +63,59 @@ end_per_testcase(_TestCase, _Config) ->
 -define(KV(N),
         binary_to_atom(<<(atom_to_binary(?FUNCTION_NAME))/binary,
                          (integer_to_binary(N))/binary>>)).
+
+%% A crash can leave a valid snapshot without its indexes file. On restart
+%% the live indexes must be rebuilt from the snapshot, otherwise major
+%% compaction deletes the segments that hold the live entries.
+missing_indexes_file_after_restart(_Config) ->
+    Kv1 = ?KV(1),
+    Members = [{Kv1, node()}],
+    KvId = hd(Members),
+    {ok, Members, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                          #{members => Members}),
+    Keys = [integer_to_binary(I) || I <- lists:seq(1, 100)],
+    %% spread the live entries thinly over all segments, whatever their
+    %% size, so that a major compaction always has something to compact
+    [begin
+         {ok, #{}} = ra_kv:put(KvId, K, K, 5000),
+         [{ok, #{}} = ra_kv:put(KvId, <<"other">>, I, 5000)
+          || I <- lists:seq(1, 50)]
+     end || K <- Keys],
+    flush_wal(),
+    ok = ra:aux_command(KvId, take_snapshot),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{snapshot_index := SnapIdx,
+                                   last_index := LastIdx}}, _} =
+                       ra:member_overview(KvId),
+                   SnapIdx == LastIdx
+           end, 100, 100),
+    ok = ra:stop_server(?SYS, KvId),
+    UId = ra_directory:uid_of(?SYS, Kv1),
+    SnapsDir = filename:join(ra_env:server_data_dir(?SYS, UId), "snapshots"),
+    [IdxFile] = filelib:wildcard(filename:join([SnapsDir, "*", "indexes"])),
+    ok = file:delete(IdxFile),
+    ok = ra:restart_server(?SYS, KvId),
+    Compaction0 = compaction_progress(KvId),
+    ra:trigger_compaction(KvId),
+    %% wait for the compaction result to be applied
+    ok = ra_lib:retry(fun () -> compaction_progress(KvId) =/= Compaction0 end,
+                      50, 100),
+    [?assertMatch({ok, _, K}, ra_kv:get(KvId, K, 5000)) || K <- Keys],
+    ra:delete_cluster([KvId]),
+    ok.
+
+compaction_progress(ServerId) ->
+    #{major_compaction_segments_compacted := Compacted} =
+        ra_counters:counters(ServerId, [major_compaction_segments_compacted]),
+    {ok, #{log := #{num_segments := NumSegments}}, _} =
+        ra:member_overview(ServerId),
+    {Compacted, NumSegments}.
+
+flush_wal() ->
+    ra_log_wal:force_roll_over(ra_log_wal),
+    ra_log_wal:last_writer_seq(ra_log_wal, <<>>),
+    ra_log_segment_writer:await(ra_log_segment_writer).
 
 delete_key(_Config) ->
     Kv1 = ?KV(1),

@@ -312,26 +312,37 @@ find_snapshots(#?MODULE{uid = UId,
                           snapshot_size = SnapshotSize}
     end.
 
+%% A missing indexes file is normal for snapshots of machines that do not
+%% implement live_indexes/1: the set is empty. For machines that do, a
+%% missing or invalid file means the live indexes are unknown and they are
+%% rebuilt from the snapshot, as assuming none would let compaction delete
+%% live entries.
+recover_indexes(_UId, _Module, undefined, _SnapDir, _Err) ->
+    %% no machine to ask for live indexes
+    [];
 recover_indexes(UId, Module, Machine, SnapDir, Err) ->
-    ?WARN("ra_snapshot: ~ts: indexes file corrupt "
-          "(~w), recovering from snapshot",
-          [UId, Err]),
-    case Module:recover(SnapDir) of
-        {ok, #{machine_version := MacVer}, MacState} ->
-            MacMod = ra_machine:which_module(
-                       Machine, MacVer),
-            Idxs = ra_machine:live_indexes(
-                     MacMod, MacState),
-            ok = write_indexes(SnapDir, Idxs),
-            ?INFO("ra_snapshot: ~ts: indexes file recovered "
-                  "~b live indexes recovered from snapshot",
-                  [UId, ra_seq:length(Idxs)]),
-            Idxs;
-        {error, RecoverErr} ->
-            ?WARN("ra_snapshot: ~ts: failed to "
-                  "recover snapshot for index "
-                  "rebuild: ~w",
-                  [UId, RecoverErr]),
+    {ok, #{machine_version := MacVer}} = Module:read_meta(SnapDir),
+    MacMod = ra_machine:which_module(Machine, MacVer),
+    %% function_exported/3 is false for a module that is not loaded yet
+    {module, _} = code:ensure_loaded(MacMod),
+    %% avoid recovering the full snapshot when the result can only be []
+    case erlang:function_exported(MacMod, live_indexes, 1) of
+        true ->
+            ?WARN("ra_snapshot: ~ts: indexes file missing or invalid "
+                  "(~w), recovering from snapshot",
+                  [UId, Err]),
+            case Module:recover(SnapDir) of
+                {ok, _, MacState} ->
+                    Live = ra_machine:live_indexes(MacMod, MacState),
+                    ok = write_indexes(SnapDir, Live),
+                    ?INFO("ra_snapshot: ~ts: indexes file recovered, "
+                          "~b live indexes recovered from snapshot",
+                          [UId, ra_seq:length(Live)]),
+                    Live;
+                {error, RecoverErr} ->
+                    error({indexes_recovery_failed, SnapDir, RecoverErr})
+            end;
+        false ->
             []
     end.
 
@@ -600,16 +611,15 @@ begin_snapshot(#{index := Idx,
                         LiveIndexes =
                             case PostPrepareEqualsMacState of
                                 true ->
-                                    case ra_machine:live_indexes(MacMod, Ref) of
-                                        [] ->
-                                            [];
-                                        LI ->
-                                            ok = write_indexes(SnapDir, LI),
-                                            LI
-                                    end;
+                                    ra_machine:live_indexes(MacMod, Ref);
                                 false ->
                                     LiveIndexes0
                             end,
+                        %% a missing file reads as no live indexes
+                        ok = case LiveIndexes of
+                                 [] -> ok;
+                                 _ -> write_indexes(SnapDir, LiveIndexes)
+                             end,
 
                         %% Snapshots must be fsync'd. Checkpoints skip fsync
                         %% and are synced later when promoted to snapshots.
@@ -633,7 +643,9 @@ begin_snapshot(#{index := Idx,
 -spec promote_checkpoint(Idx :: ra_index(), State0 :: state()) ->
     {boolean(), State :: state(), Effects :: [effect()]}.
 promote_checkpoint(PromotionIdx,
-                   #?MODULE{module = Mod,
+                   #?MODULE{uid = UId,
+                            module = Mod,
+                            machine = Machine,
                             sync_server = SyncServer,
                             snapshot_directory = SnapDir,
                             checkpoint_directory = CheckpointDir,
@@ -652,17 +664,20 @@ promote_checkpoint(PromotionIdx,
             Self = self(),
             Fun = fun() ->
                           StartTime = erlang:monotonic_time(),
+                          %% resolved before the rename so that a failed
+                          %% rebuild cannot leave an unusable snapshot
+                          Indexes = case indexes(Checkpoint) of
+                                        {ok, Idxs} ->
+                                            Idxs;
+                                        {error, Err} ->
+                                            recover_indexes(UId, Mod, Machine,
+                                                            Checkpoint, Err)
+                                    end,
                           ok = maybe_sync(snapshot, SyncServer,
                                           Mod, Checkpoint),
                           ok = ra_file:rename(Checkpoint, Snapshot),
                           _ = ra_lib:sync_dir(CheckpointDir),
                           _ = ra_lib:sync_dir(SnapDir),
-                          Indexes = case indexes(Snapshot) of
-                                        {ok, Idxs} ->
-                                            Idxs;
-                                        _ ->
-                                            []
-                                    end,
                           EndTime = erlang:monotonic_time(),
                           Duration = erlang:convert_time_unit(EndTime - StartTime,
                                                               native, millisecond),
@@ -1052,9 +1067,6 @@ indexes(Dir) ->
                 _:_ ->
                     {error, invalid_format}
             end;
-        {error, enoent} ->
-            %% no indexes
-            {ok, []};
         Err ->
             Err
     end.
