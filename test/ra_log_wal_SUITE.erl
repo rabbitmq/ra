@@ -48,6 +48,7 @@ all_tests() ->
      recover_existing_mem_table_with_deletes,
      recover_existing_mem_table_overwrite,
      recover_implicit_truncate,
+     recover_truncate_after_last_entry,
      recover_delete_uid,
      write_to_unavailable_wal_returns_error,
      write_many,
@@ -1384,6 +1385,45 @@ recover_implicit_truncate(Config) ->
               ct:fail("new_mem_tables_timeout")
     end,
 
+    meck:unload(),
+    proc_lib:stop(Pid2),
+    ok.
+
+recover_truncate_after_last_entry(Config) ->
+    %% The WAL holds entries up to the snapshot index (5) and then the first
+    %% entry after the snapshot, written as a truncating write (6). The
+    %% recovery must accept the truncating write: the entries up to 5 are
+    %% covered by the snapshot.
+    meck:new(ra_log_segment_writer, [passthrough]),
+    meck:expect(ra_log_segment_writer, await, fun(_) -> ok end),
+    Conf = ?config(wal_conf, Config),
+    {UId, _} = WriterId = ?config(writer_id, Config),
+    {ok, Pid} = ra_log_wal:start_link(Conf),
+    Data = <<"data">>,
+    Tid = ets:new(?FUNCTION_NAME, []),
+    [{ok, _} = ra_log_wal:write(Pid, WriterId, Tid, I, 1, Data)
+     || I <- lists:seq(1, 5)],
+    await_written(WriterId, 1, [{1, 5}]),
+    ok = ra_log_snapshot_state:insert(ra_log_snapshot_state, UId, 5, 6, []),
+    [{ok, _} = ra_log_wal:write(Pid, WriterId, Tid, I, 1, Data)
+     || I <- lists:seq(6, 7)],
+    await_written(WriterId, 1, [{6, 7}]),
+    flush(),
+    ok = proc_lib:stop(Pid),
+    %% as after a restart of the node: the snapshot state is not known yet
+    ra_log_snapshot_state:delete(ra_log_snapshot_state, UId),
+    {ok, Pid2} = ra_log_wal:start_link(Conf),
+    {ok, Mt} = ra_log_ets:mem_table_please(?config(names, Config), UId),
+    ?assertMatch(#{size := 2}, ra_mt:info(Mt)),
+    MtTid = ra_mt:tid(Mt),
+    receive
+        {'$gen_cast',
+         {mem_tables, #{UId := [{MtTid, [7, 6]}]}, _Wal}} ->
+            ok
+    after 2000 ->
+              flush(),
+              ct:fail("new_mem_tables_timeout")
+    end,
     meck:unload(),
     proc_lib:stop(Pid2),
     ok.

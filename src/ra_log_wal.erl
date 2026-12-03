@@ -1199,8 +1199,10 @@ handle_trunc(#conf{names = Names}, true, UId, Idx,
                        tables = Tbls} = State) ->
     case Tbls of
         #{UId := Mt0} when Mode == initial ->
-            %% only meddle with mem table data in initial mode
-            {Specs, Mt} = ra_mt:set_first(Idx-1, Mt0),
+            %% only meddle with mem table data in initial mode; a
+            %% truncating write is at the first live index, as the
+            %% server's own set_first/2 calls (ra_log)
+            {Specs, Mt} = ra_mt:set_first(Idx, Mt0),
             [begin
                  ok = ra_log_ets:execute_delete(Names, UId, Spec)
              end|| Spec <- Specs],
