@@ -67,7 +67,8 @@ all_tests() ->
      forget_writer_removes_entry,
      counters_track_writes_and_file_size,
      recovery_trims_stale_writers,
-     recover_multi_wal_with_concurrent_deletes
+     recover_multi_wal_with_concurrent_deletes,
+     recover_entry_in_two_wal_files
     ].
 
 groups() ->
@@ -1869,6 +1870,57 @@ recover_multi_wal_with_concurrent_deletes(Config) ->
     %% Before the fix this would crash with {case_clause,{error,gap_detected}}.
     {ok, Pid2} = ra_log_wal:start_link(Conf),
     ?assertMatch({ok, 200}, ra_log_wal:last_writer_seq(Pid2, UId)),
+    meck:unload(),
+    proc_lib:stop(Pid2),
+    ok.
+
+recover_entry_in_two_wal_files(Config) ->
+    %% A WAL that fails after writing an entry, before the writer learns it
+    %% is written, leaves it in its file; the writer resends it, and the next
+    %% WAL writes it into its own file. A recovery of both files while the
+    %% entry is still in the mem table must ask for it to be flushed once:
+    %% asked twice, the segment writer finds it gone the second time (the
+    %% server drops it once told it is in a segment) and exits with
+    %% missing_index.
+    ok = logger:set_primary_config(level, all),
+    Conf = ?config(wal_conf, Config),
+    {UId, _} = WriterId = ?config(writer_id, Config),
+    Data = <<42:256/unit:8>>,
+    meck:new(ra_log_segment_writer, [passthrough]),
+    meck:expect(ra_log_segment_writer, await, fun(_) -> ok end),
+    {ok, Pid} = ra_log_wal:start_link(Conf),
+    {ok, Mt0} = ra_log_ets:mem_table_please(?config(names, Config), UId),
+    Tid = ra_mt:tid(Mt0),
+    _ = lists:foldl(
+          fun (Idx, Acc0) ->
+                  {ok, Acc} = ra_mt:insert({Idx, 1, Data}, Acc0),
+                  {ok, _} = ra_log_wal:write(Pid, WriterId, Tid, Idx, 1, Data),
+                  Acc
+          end, Mt0, lists:seq(1, 8)),
+    ok = await_written(WriterId, 1, [{1, 8}]),
+    ok = ra_log_wal:force_roll_over(Pid),
+    receive
+        {'$gen_cast', {mem_tables, #{UId := _}, _}} -> ok
+    after 5000 ->
+              flush(),
+              ct:fail("mem_tables timeout for first wal")
+    end,
+    %% the writer resends 8, into the second file
+    {ok, _} = ra_log_wal:write(Pid, WriterId, Tid, 8, 1, Data),
+    ok = await_written(WriterId, 1, [8]),
+    flush(),
+    ok = proc_lib:stop(ra_log_wal),
+    {ok, Pid2} = ra_log_wal:start_link(Conf),
+    Asked = [receive
+                 {'$gen_cast', {mem_tables, Ranges, _}} ->
+                     [I || {T, Seq} <- maps:get(UId, Ranges, []),
+                           T == Tid,
+                           I <- ra_seq:expand(Seq)]
+             after 5000 ->
+                       flush(),
+                       ct:fail("mem_tables timeout after recovery")
+             end || _ <- [1, 2]],
+    ?assertEqual(1, length([8 || Is <- Asked, lists:member(8, Is)])),
     meck:unload(),
     proc_lib:stop(Pid2),
     ok.
