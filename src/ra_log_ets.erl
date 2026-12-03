@@ -50,26 +50,20 @@ mem_table_please(Names, UId) ->
 
 -spec mem_table_please(ra_system:names(), ra:uid(), read | read_write) ->
     {ok, ra_mt:state()} | {error, term()}.
-mem_table_please(#{log_ets := Name,
-                   open_mem_tbls := OpnMemTbls}, UId, Mode) ->
-    case ets:lookup(OpnMemTbls, UId) of
-        [] ->
-            case gen_server:call(Name, {mem_table_please, UId, #{}}, infinity) of
-                {ok, [Tid | Rem]} ->
-                    Mt = lists:foldl(
-                           fun (T, Acc) ->
-                                   ra_mt:init_successor(T, Mode, Acc)
-                           end, ra_mt:init(Tid, Mode), Rem),
-                    {ok, Mt};
-                Err ->
-                    Err
-            end;
-        [{_, Tid} | Rem] ->
+mem_table_please(#{log_ets := Name}, UId, Mode) ->
+    %% Asked of ra_log_ets even when the tables are open: a delete that an
+    %% earlier incarnation of this server asked for (execute_delete/3, a cast)
+    %% runs before the answer, so the indexes ra_mt:init/2 reads are not
+    %% deleted under the mem table afterwards.
+    case gen_server:call(Name, {mem_table_please, UId, #{}}, infinity) of
+        {ok, [Tid | Rem]} ->
             Mt = lists:foldl(
-                   fun ({_, T}, Acc) ->
+                   fun (T, Acc) ->
                            ra_mt:init_successor(T, Mode, Acc)
                    end, ra_mt:init(Tid, Mode), Rem),
-            {ok, Mt}
+            {ok, Mt};
+        Err ->
+            Err
     end.
 
 -spec new_mem_table_please(ra_system:names(), ra:uid(), ra_mt:state()) ->
@@ -122,7 +116,7 @@ handle_call({mem_table_please, UId, Opts}, _From,
             true = ets:insert(OpnMemTbls, {UId, Tid}),
             {reply, {ok, [Tid]}, State};
         Tids ->
-            {reply, {ok, Tids}, State#state{}}
+            {reply, {ok, [Tid || {_, Tid} <- Tids]}, State}
     end;
 handle_call({new_mem_table_please, UId, Opts}, _From,
             #state{names = #{open_mem_tbls := OpnMemTbls}} = State) ->
