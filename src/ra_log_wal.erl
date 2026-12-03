@@ -115,7 +115,12 @@
                    ranges = #{} :: #{ra_uid() =>
                                      [{ets:tid(), ra_seq:state()}]},
                    tables = #{} :: #{ra_uid() => ra_mt:state()},
-                   writers = #{} :: #{ra_uid() => {in_seq, ra:index()}}
+                   writers = #{} :: #{ra_uid() => {in_seq, ra:index()}},
+                   %% post_boot: the indexes of each mem table that an
+                   %% earlier file of this recovery already asked the
+                   %% segment writer to flush
+                   handed = #{} :: #{{ra_uid(), ets:tid()} =>
+                                     [ra_seq:state()]}
                   }).
 -record(state, {conf = #conf{},
                 file_num = 0 :: non_neg_integer(),
@@ -424,8 +429,8 @@ recover_wal(Dir, #conf{system = System,
     SeedWriters = recover_writers(Dir),
     ?DEBUG("WAL in ~ts: recovered ~b writers from snapshot file",
            [System, map_size(SeedWriters)]),
-    {FinalWriters, _FinalTables} =
-    lists:foldl(fun (F, {Writers0, Tables0}) ->
+    {FinalWriters, _FinalTables, _Handed} =
+    lists:foldl(fun (F, {Writers0, Tables0, Handed0}) ->
                         ?DEBUG("WAL in ~ts: recovering ~ts, Mode ~s",
                                [System, F, Mode]),
                         WalFile = filename:join(Dir, F),
@@ -436,7 +441,8 @@ recover_wal(Dir, #conf{system = System,
                             timer:tc(fun () ->
                                              recover_wal_chunks(Conf, Fd,
                                                                 Writers0,
-                                                                Tables0, Mode)
+                                                                Tables0,
+                                                                Handed0, Mode)
                                      end),
 
                         ok = ra_log_segment_writer:accept_mem_tables(SegWriter,
@@ -445,8 +451,16 @@ recover_wal(Dir, #conf{system = System,
                         close_existing(Fd),
                         ?DEBUG("WAL in ~ts: recovered ~ts time taken ~bms - recovered ~b writers",
                                [System, F, Time div 1000, map_size(Writers)]),
-                        {Writers, Tables}
-                end, {SeedWriters, #{}}, WalFiles),
+                        Handed = maps:fold(
+                                   fun (UId, TidSeqs, Acc0) ->
+                                           lists:foldl(
+                                             fun ({Tid, Seq}, Acc) ->
+                                                     K = {UId, Tid},
+                                                     Acc#{K => [Seq | maps:get(K, Acc, [])]}
+                                             end, Acc0, TidSeqs)
+                                   end, Handed0, Ranges),
+                        {Writers, Tables, Handed}
+                end, {SeedWriters, #{}, #{}}, WalFiles),
 
     ?DEBUG("WAL in ~ts: final writers recovered ~b",
            [System, map_size(FinalWriters)]),
@@ -918,11 +932,12 @@ dump_records(<<_:1/unsigned, 1:1/unsigned, _Id:22/unsigned,
 dump_records(<<>>, Entries) ->
     Entries.
 
-recover_wal_chunks(#conf{} = Conf, Fd, Writers, Tables, Mode) ->
+recover_wal_chunks(#conf{} = Conf, Fd, Writers, Tables, Handed, Mode) ->
     Chunk = read_wal_chunk(Fd, Conf#conf.recovery_chunk_size),
     recover_records(Conf, Fd, Chunk, #{}, #recovery{mode = Mode,
                                                     writers = Writers,
-                                                    tables = Tables}).
+                                                    tables = Tables,
+                                                    handed = Handed}).
 % All zeros indicates end of a pre-allocated wal file
 recover_records(_, _Fd, <<0:1/unsigned, 0:1/unsigned, 0:22/unsigned,
                           IdDataLen:16/unsigned, _:IdDataLen/binary,
@@ -1165,7 +1180,8 @@ recover_entry(Names, UId, {Idx, Term, _}, SmallestIdx,
               #recovery{mode = post_boot,
                         ranges = Ranges0,
                         writers = Writers,
-                        tables = Tables} = State) ->
+                        tables = Tables,
+                        handed = Handed} = State) ->
     Mt0 = case Tables of
               #{UId := M} -> M;
               _ ->
@@ -1183,8 +1199,18 @@ recover_entry(Names, UId, {Idx, Term, _}, SmallestIdx,
                                 writers = Writers#{UId => {in_seq, Idx}},
                                 tables = Tables#{UId => Mt0}}};
         Tid ->
-            Ranges = update_ranges(Ranges0, UId, Tid,
-                                   SmallestIdx, [Idx]),
+            %% an entry written again into a later file (resent after a
+            %% WAL failure) is flushed once: asked twice, the segment writer
+            %% finds it gone the second time, as the server drops what it
+            %% is told is in a segment, and exits with missing_index
+            Ranges = case lists:any(fun (Seq) -> ra_seq:in(Idx, Seq) end,
+                                    maps:get({UId, Tid}, Handed, [])) of
+                         true ->
+                             Ranges0;
+                         false ->
+                             update_ranges(Ranges0, UId, Tid,
+                                           SmallestIdx, [Idx])
+                     end,
             {ok, State#recovery{ranges = Ranges,
                                 writers = Writers#{UId => {in_seq, Idx}},
                                 tables = Tables#{UId => Mt0}}}
