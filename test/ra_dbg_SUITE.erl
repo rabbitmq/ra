@@ -25,7 +25,8 @@ groups() ->
 all_tests() ->
   [
     replay,
-    filter_entry_duplicate
+    filter_entry_duplicate,
+    wal2list_stops_at_a_partial_record
   ].
 
 init_per_suite(Config) ->
@@ -73,6 +74,27 @@ filter_entry_duplicate(_Config) ->
     Wal = lists:reverse(WalInReverseOrder),
     Wal = ra_dbg:filter_duplicate_entries(lists:append(WalInReverseOrder, WalInReverseOrder)),
     ok.
+
+%% A WAL file that ends inside a record, as when the WAL stopped while writing
+%% it: wal2list returns the records before it, as recovery does.
+wal2list_stops_at_a_partial_record(_Config) ->
+    execute_state_machine(),
+    application:stop(ra),
+    WalFile = wal_file(),
+    {ok, Bin} = file:read_file(WalFile),
+    [_Last | Earlier] = Full = ra_log_wal:wal2list(WalFile),
+    Copy = WalFile ++ ".partial",
+    Earlier = cut_in_last_record(Bin, byte_size(Bin) - 1, length(Full), Copy),
+    ok.
+
+%% The file cut one byte shorter each time, until it ends inside its last
+%% record.
+cut_in_last_record(Bin, Len, N, Copy) ->
+    ok = file:write_file(Copy, binary:part(Bin, 0, Len)),
+    case ra_log_wal:wal2list(Copy) of
+        L when length(L) < N -> L;
+        _ -> cut_in_last_record(Bin, Len - 1, N, Copy)
+    end.
 
 execute_state_machine() ->
   %% creating a new WAL file with ra_fifo
