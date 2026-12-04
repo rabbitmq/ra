@@ -916,6 +916,10 @@ dump_records(<<_:1/unsigned, 1:1/unsigned, _Id:22/unsigned,
             exit({crc_failed_for, Idx, EntryData})
     end;
 dump_records(<<>>, Entries) ->
+    Entries;
+%% a record written in part, the WAL stopped while writing it: recovery
+%% stops there too (recover_records/5 reads on and finds the end of the file)
+dump_records(_Partial, Entries) ->
     Entries.
 
 recover_wal_chunks(#conf{} = Conf, Fd, Writers, Tables, Mode) ->
