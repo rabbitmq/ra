@@ -713,8 +713,7 @@ roll_over(#state{wal = Wal0, file_num = Num0,
     {Conf, Wal} = open_wal(NextFile, NextMaxBytes, Conf0),
     counters:put(Conf#conf.counter, ?C_CURRENT_FILE_SIZE, 0),
     counters:put(Conf#conf.counter, ?C_MAX_FILE_SIZE, NextMaxBytes),
-    %% ignore the result as not supported on windows
-    _ = ra_lib:sync_dir(Dir),
+    ok = ra_lib:sync_dir(Dir),
     State0#state{conf = Conf,
                  wal = Wal,
                  file_num = Num}.

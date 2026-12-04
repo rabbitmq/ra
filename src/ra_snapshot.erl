@@ -655,8 +655,8 @@ promote_checkpoint(PromotionIdx,
                           ok = maybe_sync(snapshot, SyncServer,
                                           Mod, Checkpoint),
                           ok = ra_file:rename(Checkpoint, Snapshot),
-                          _ = ra_lib:sync_dir(CheckpointDir),
-                          _ = ra_lib:sync_dir(SnapDir),
+                          ok = ra_lib:sync_dir(CheckpointDir),
+                          ok = ra_lib:sync_dir(SnapDir),
                           Indexes = case indexes(Snapshot) of
                                         {ok, Idxs} ->
                                             Idxs;
@@ -803,7 +803,7 @@ complete_accept(Chunk, Num, Machine,
     %% delete accepting marker file
     AcceptMarker = filename:join(SnapDir, <<"accepting">>),
     _ = prim_file:delete(AcceptMarker),
-    _ = ra_lib:sync_dir(SnapDir),
+    ok = ra_lib:sync_dir(SnapDir),
     %% assert accepting marker is no longer there
     ?assertNot(filelib:is_file(AcceptMarker)),
     SmallestIdx = case ra_seq:first(LiveIndexes) of
@@ -1098,18 +1098,16 @@ maybe_sync(checkpoint, _SyncServer, _Mod, _Dir) ->
     ok;
 maybe_sync(snapshot, undefined, Mod, Dir) ->
     ok = Mod:sync(Dir),
-    _ = ra_lib:sync_dir(Dir),
-    _ = ra_lib:sync_dir(filename:dirname(Dir)),
-    ok;
+    ok = ra_lib:sync_dir(Dir),
+    ok = ra_lib:sync_dir(filename:dirname(Dir));
 maybe_sync(snapshot, SyncServer, Mod, Dir) ->
     ok = ra_log_sync:sync(
            SyncServer,
            fun() ->
                    ok = Mod:sync(Dir),
-                   _ = ra_lib:sync_dir(Dir),
-                   _ = ra_lib:sync_dir(
-                         filename:dirname(Dir)),
-                   ok
+                   ok = ra_lib:sync_dir(Dir),
+                   ok = ra_lib:sync_dir(
+                          filename:dirname(Dir))
            end).
 
 %% Recovery checkpoint functions

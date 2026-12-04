@@ -344,8 +344,7 @@ flush_mem_table_range(ServerUId, {Tid, Seq},
                          Created1 orelse
                          Closed0 =/= [] of
                         true ->
-                            _ = ra_lib:sync_dir(Dir),
-                            ok;
+                            ok = ra_lib:sync_dir(Dir);
                         false ->
                             ok
                     end,
@@ -577,7 +576,7 @@ open_file_err(Dir, File, SegConf, Err) ->
             ?WARN("segment_writer: missing header in segment file ~ts "
                   "deleting file and retrying recovery", [File]),
             _ = prim_file:delete(File),
-            _ = ra_lib:sync_dir(Dir),
+            ok = ra_lib:sync_dir(Dir),
             open_file(Dir, SegConf);
         {error, enoent} ->
             ?DEBUG("segment_writer: failed to open segment file ~ts "
