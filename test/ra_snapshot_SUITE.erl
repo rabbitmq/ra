@@ -39,6 +39,7 @@ all_tests() ->
      init_multi,
      take_snapshot,
      take_snapshot_crash,
+     take_snapshot_dir_sync_fails,
      take_snapshot_with_ra_seq_live_indexes,
      init_recover,
      init_recover_voter_status,
@@ -167,6 +168,31 @@ take_snapshot_crash(Config) ->
     %% snapshot as faulty and clear it up
 
     ok.
+
+%% A snapshot whose directory fails to sync is not durable: its writer must
+%% fail, and no snapshot_written must follow. Taken as written, the log moves
+%% its first live index past entries that a power loss then leaves covered by
+%% no snapshot.
+take_snapshot_dir_sync_fails(Config) ->
+    State0 = init_state(Config),
+    Meta = meta(55, 2, [node()]),
+    MacState = ?FUNCTION_NAME,
+    {State1, [{bg_work, Fun, _}]} =
+         ra_snapshot:begin_snapshot(Meta, ?MACMOD, MacState, snapshot, State0),
+    meck:new(ra_lib, [passthrough]),
+    meck:expect(ra_lib, sync_dir, fun (_) -> {error, eio} end),
+    try
+        ?assertError({badmatch, {error, eio}}, Fun())
+    after
+        meck:unload(ra_lib)
+    end,
+    {{55, 2}, snapshot} = ra_snapshot:pending(State1),
+    receive
+        {ra_log_event, {snapshot_written, _, _, _, _, _} = Written} ->
+            ct:fail({written_without_durable_dir, Written})
+    after 100 ->
+              ok
+    end.
 
 %% Test that ra_machine:live_indexes/2 correctly handles the {ra_seq, Seq}
 %% return type from the machine callback, allowing machines to return

@@ -539,9 +539,21 @@ sync_file(Name) ->
             Err
     end.
 
+%% @doc Sync a directory, so that the files created, renamed or deleted in it
+%% are durable. A failure is returned: whoever relies on the change being
+%% durable must not go on. On Windows a directory cannot be opened to be
+%% synced, and there it is a no-op.
 -spec sync_dir(file:name_all()) ->
     ok | {error, file_err()}.
 sync_dir(Dir) ->
+    case os:type() of
+        {win32, _} ->
+            ok;
+        _ ->
+            do_sync_dir(Dir)
+    end.
+
+do_sync_dir(Dir) ->
     case file:open(Dir, [read, directory, raw]) of
         {ok, Fd} ->
             case file:datasync(Fd) of
