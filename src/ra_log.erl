@@ -1633,7 +1633,9 @@ wal_write_batch(#?MODULE{cfg = #cfg{uid = UId,
                          mem_table = Mt0} = State,
                 [{FstIdx, _, _} | _] = Entries) ->
     WriterId = {UId, self()},
-    PrevIdx = previous_wal_index(State),
+    %% entries that overwrite follow FstIdx - 1, not the last index they
+    %% replace: the WAL may never have had that one
+    PrevIdx = min(FstIdx - 1, previous_wal_index(State)),
     %% all entries in a transaction are written to the same tid
     Tid = ra_mt:tid(Mt0),
     {WalCommands, Num, LastIdx, Pend} =
