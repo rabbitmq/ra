@@ -20,6 +20,8 @@ all() ->
 all_tests() ->
     [
      resend_write_lost_in_wal_crash,
+     overwrite_after_wal_lost_last_entry,
+     overwrite_after_wal_lost_last_entry_restart,
      writes_not_lost_after_multiple_wal_crashes,
      resend_after_written_event_lost_in_wal_crash,
      resend_write_after_tick,
@@ -1457,6 +1459,64 @@ resend_write_lost_in_wal_crash(Config) ->
     {[_, _, _, _, _], _} = ra_log_take(9, 14, Log6),
     ra_log:close(Log6),
 
+    ok.
+
+%% The WAL lost index 10 (it crashed before writing it) when a new leader
+%% overwrote 8..11. The overwrite must be written as it is: a resend request
+%% for 10 made the WAL drop 8 and the log write 10 and 11 again, and once a
+%% roll over put the two copies in different files, the segment writer
+%% exited with missing_index on the second.
+overwrite_after_wal_lost_last_entry(Config) ->
+    Log0 = ra_log_init(Config),
+    Log1 = append_n(1, 10, 2, Log0),
+    Log2 = assert_log_events(Log1, fun (L) ->
+                                           {9, 2} == ra_log:last_written(L)
+                                   end),
+    WalPid = whereis(ra_log_wal),
+    erlang:suspend_process(WalPid),
+    Log3 = append_n(10, 11, 2, Log2),
+    exit(WalPid, kill),
+    wait_for_wal(WalPid),
+    SegWriter = whereis(ra_log_segment_writer),
+    {ok, Log4} = ra_log:write([{I, 3, I} || I <- lists:seq(8, 11)], Log3),
+    ok = ra_log_wal:force_roll_over(ra_log_wal),
+    ok = ra_log_segment_writer:await(ra_log_segment_writer),
+    Log5 = deliver_all_log_events(Log4, 200),
+    ok = ra_log_wal:force_roll_over(ra_log_wal),
+    ok = ra_log_segment_writer:await(ra_log_segment_writer),
+    Log6 = deliver_all_log_events(Log5, 200),
+    ?assertEqual(SegWriter, whereis(ra_log_segment_writer)),
+    Log7 = assert_log_events(Log6, fun (L) ->
+                                           {11, 3} == ra_log:last_written(L)
+                                   end),
+    {[{8, 3, 8}, {9, 3, 9}, {10, 3, 10}, {11, 3, 11}], _} =
+        ra_log_take(8, 11, Log7),
+    ra_log:close(Log7),
+    ok.
+
+%% The same overwrite, then a restart of Ra: the entry the WAL dropped left
+%% the replaced entry 8 in it, and recovery read the old term at 8 back into
+%% the log, an entry that was overwritten.
+overwrite_after_wal_lost_last_entry_restart(Config) ->
+    Log0 = ra_log_init(Config),
+    Log1 = append_n(1, 10, 2, Log0),
+    Log2 = assert_log_events(Log1, fun (L) ->
+                                           {9, 2} == ra_log:last_written(L)
+                                   end),
+    WalPid = whereis(ra_log_wal),
+    erlang:suspend_process(WalPid),
+    Log3 = append_n(10, 11, 2, Log2),
+    exit(WalPid, kill),
+    wait_for_wal(WalPid),
+    {ok, Log4} = ra_log:write([{I, 3, I} || I <- lists:seq(8, 11)], Log3),
+    Log5 = deliver_all_log_events(Log4, 200),
+    ra_log:close(Log5),
+    application:stop(ra),
+    start_ra(Config),
+    Log6 = ra_log_init(Config),
+    {[{8, 3, 8}, {9, 3, 9}, {10, 3, 10}, {11, 3, 11}], _} =
+        ra_log_take(8, 11, Log6),
+    ra_log:close(Log6),
     ok.
 
 writes_not_lost_after_multiple_wal_crashes(Config) ->
