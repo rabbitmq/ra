@@ -38,6 +38,7 @@ all_tests() ->
      delete_server_keeps_replacement,
      delete_server_keeps_starting_replacement_state,
      delete_server_clears_leaderboard,
+     dets_files_synced_when_opened,
      start_cluster_when_member_exits,
      start_cluster_election_timeout,
      start_cluster_timeout_members_exist,
@@ -2182,6 +2183,45 @@ validate_state_on_node(Name, Expected) ->
 dump(T) ->
     ct:pal("DUMP: ~p", [T]),
     T.
+
+%% A new system's names.dets and meta.dets are synced once opened, the file
+%% itself too: dets:sync/1 syncs nothing for a table with no change, as one
+%% dets just repaired. A file dets created or repaired and nothing synced
+%% can be left empty or torn by a power loss after its directory was
+%% synced, and dets then refuses it (not_a_dets_file): the system never
+%% starts again.
+dets_files_synced_when_opened(Config) ->
+    Sys = list_to_atom(?config(test_name, Config) ++ "_sys"),
+    Dir = filename:join(?config(priv_dir, Config), Sys),
+    #{directory_rev := NamesTab, log_meta := MetaTab} = Names = ra_system:derive_names(Sys),
+    Cfg = (ra_system:default_config())#{name => Sys, names => Names,
+                                        data_dir => Dir, wal_data_dir => Dir},
+    %% call tracing, not a mock: the module dets stays loaded as it is
+    1 = erlang:trace_pattern({dets, sync, 1}, true, [global]),
+    1 = erlang:trace_pattern({ra_lib, sync_file, 1}, true, [global]),
+    _ = erlang:trace(all, true, [call, {tracer, self()}]),
+    {ok, _} = ra_system:start(Cfg),
+    _ = erlang:trace(all, false, [call]),
+    1 = erlang:trace_pattern({dets, sync, 1}, false, [global]),
+    1 = erlang:trace_pattern({ra_lib, sync_file, 1}, false, [global]),
+    %% every trace message sent so far is in the mailbox
+    Delivered = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Delivered} -> ok end,
+    {Tabs, Files} = synced([], []),
+    ok = ra_system:stop(Sys),
+    ?assert(lists:member(NamesTab, Tabs)),
+    ?assert(lists:member(MetaTab, Tabs)),
+    ?assert(lists:member(filename:join(Dir, "names.dets"), Files)),
+    ?assert(lists:member(filename:join(Dir, "meta.dets"), Files)),
+    ok.
+
+synced(Tabs, Files) ->
+    receive
+        {trace, _, call, {dets, sync, [Tab]}} -> synced([Tab | Tabs], Files);
+        {trace, _, call, {ra_lib, sync_file, [File]}} -> synced(Tabs, [File | Files])
+    after 0 ->
+        {Tabs, Files}
+    end.
 
 nth_server_name(Config, N) when is_integer(N) ->
     {ra_server:name(?config(test_name, Config), erlang:integer_to_list(N)),

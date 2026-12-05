@@ -52,6 +52,14 @@ init(#{name := System,
     MetaFile = filename:join(Dir, "meta.dets"),
     {ok, Ref} = dets:open_file(TblName, [{file, MetaFile},
                                          {auto_save, ?SYNC_INTERVAL}]),
+    %% the file as opened (created, or repaired after an unclean stop) made
+    %% durable, then its name: otherwise a power loss can leave it empty or
+    %% torn, which dets cannot open. dets:sync/1 writes what dets holds;
+    %% sync_file/1 syncs the file, which dets:sync/1 does not do for a table
+    %% with no change (a repaired one)
+    ok = dets:sync(TblName),
+    ok = ra_lib:sync_file(MetaFile),
+    ok = ra_lib:sync_dir(Dir),
     _ = ets:new(TblName, [named_table, public, {read_concurrency, true}]),
     TblName = dets:to_ets(TblName, TblName),
     ?INFO("ra: meta data store initialised for system ~ts. ~b record(s) recovered",
