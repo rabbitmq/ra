@@ -11,6 +11,10 @@
 
 -compile(inline_list_funcs).
 
+%% Ticks after the commit index last moved during which the leader sends it
+%% again to the followers that hold every entry (commit_index_rpcs/1).
+-define(COMMIT_INDEX_RESENDS, 3).
+
 -elvis([{elvis_style, dont_repeat_yourself, disable}]).
 -elvis([{elvis_style, god_modules, disable}]).
 
@@ -45,6 +49,7 @@
          machine_query/2,
          % TODO: hide behind a handle_leader
          make_rpcs/1,
+         commit_index_rpcs/1,
          update_release_cursor/4,
          promote_checkpoint/2,
          checkpoint/3,
@@ -98,6 +103,9 @@
                                                  consistent_query_ref()}),
       pending_consistent_queries := [consistent_query_ref()],
       commit_latency => option(non_neg_integer()),
+      %% the commit index the leader sends again on its next ticks, and how
+      %% many times (commit_index_rpcs/1)
+      commit_index_resends => {ra_index(), non_neg_integer()},
       %% snapshot_phase tracks the current phase of snapshot reception:
       %% - chunk_flag() for normal phases (init, pre, next, last)
       %% - {awaiting_pending, EventType, Rpc} when waiting for pending WAL
@@ -2362,6 +2370,38 @@ make_rpcs(State) ->
     {State1, EffectsHR} = update_heartbeat_rpc_effects(State),
     {State2, EffectsAER} = make_rpcs_for(stale_peers(State1), State1),
     {State2, EffectsAER ++ EffectsHR}.
+
+%% Called on the leader's tick. A follower learns the commit index from an
+%% append_entries_rpc, and the leader counts it as sent once it has sent it
+%% (commit_index_sent): a follower that holds every entry is sent nothing
+%% more. If that rpc is lost (a distribution channel that goes down loses the
+%% signals in it), the follower stays at the previous commit index until the
+%% next command, however long that is. For ?COMMIT_INDEX_RESENDS ticks after
+%% the commit index last moved, the leader sends it again, in an
+%% append_entries_rpc without entries, to each follower that holds every
+%% entry; an idle cluster sends nothing.
+-spec commit_index_rpcs(ra_server_state()) -> {ra_server_state(), effects()}.
+commit_index_rpcs(#{commit_index := CommitIndex, log := Log} = State0) ->
+    Left = case State0 of
+               #{commit_index_resends := {CommitIndex, L}} -> L;
+               _ -> ?COMMIT_INDEX_RESENDS
+           end,
+    case Left of
+        0 ->
+            {State0#{commit_index_resends => {CommitIndex, 0}}, []};
+        _ ->
+            NextLogIdx = ra_log:next_index(Log),
+            InSync = maps:filter(
+                       fun (_, #{status := normal,
+                                 next_index := NI,
+                                 match_index := MI}) ->
+                               NI =:= NextLogIdx andalso MI =:= NI - 1;
+                           (_, _) ->
+                               false
+                       end, peers(State0)),
+            {State, Effects} = make_rpcs_for(InSync, State0),
+            {State#{commit_index_resends => {CommitIndex, Left - 1}}, Effects}
+    end.
 
 % makes empty append entries for peers that aren't pipelineable
 make_all_rpcs(State0) ->

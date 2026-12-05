@@ -609,8 +609,11 @@ leader(info, {unsuspend_peer, PeerId}, State0) ->
 leader(_, tick_timeout,
        #state{conf = #conf{tick_timeout = TickTimeMs},
               commit_rate = CommitRate0} = State0) ->
-    {State1, RpcEffs} = make_rpcs(State0),
-    ServerState0 = State1#state.server_state,
+    {State1a, RpcEffs0} = make_rpcs(State0),
+    {ServerState0, CommitEffs} =
+        ra_server:commit_index_rpcs(State1a#state.server_state),
+    State1 = State1a#state{server_state = ServerState0},
+    RpcEffs = RpcEffs0 ++ CommitEffs,
     CommitRate = update_commit_rate(CommitRate0, ServerState0, TickTimeMs),
     Effects = ra_server:tick(ServerState0),
     ServerState = ra_server:log_tick(ServerState0),
