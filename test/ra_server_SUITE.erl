@@ -23,6 +23,7 @@
 all() ->
     [
      init_test,
+     commit_index_resent_to_followers_in_sync,
      recover_restores_cluster_changes,
      recovered_cluster_change_overwritten,
      election_timeout,
@@ -4539,6 +4540,42 @@ empty_state(NumServers, Id) ->
                      initial_members => Servers,
                      log_init_args => #{uid => <<>>},
                      machine => {simple, fun (E, _) -> E end, <<>>}}). % just keep last applied value
+
+%% The rpc that carried commit index 3 to both followers, which hold every
+%% entry, was lost: make_rpcs/1 sends them nothing more, and the leader's
+%% next three ticks send them the commit index again; then nothing, until
+%% the commit index moves. A follower missing entries is left to make_rpcs/1.
+commit_index_resent_to_followers_in_sync(_Config) ->
+    N2 = ?N2, N3 = ?N3,
+    #{cluster := Cluster0} = State0 = base_state(3, ?FUNCTION_NAME),
+    Leader0 = State0#{cluster => maps:map(fun (_, P) ->
+                                                   P#{commit_index_sent => 3}
+                                           end, Cluster0)},
+    {_, []} = ra_server:make_rpcs(Leader0),
+    Resent = fun (Effects) ->
+                     lists:sort([To || {send_rpc, To,
+                                        #append_entries_rpc{entries = [],
+                                                            leader_commit = 3}}
+                                           <- Effects])
+             end,
+    {Leader1, E1} = ra_server:commit_index_rpcs(Leader0),
+    [N2, N3] = Resent(E1),
+    {Leader2, E2} = ra_server:commit_index_rpcs(Leader1),
+    [N2, N3] = Resent(E2),
+    {Leader3, E3} = ra_server:commit_index_rpcs(Leader2),
+    [N2, N3] = Resent(E3),
+    {Leader4, []} = ra_server:commit_index_rpcs(Leader3),
+    {_, []} = ra_server:commit_index_rpcs(Leader4),
+    %% the commit index moved since the last resend: three more
+    {_, E5} = ra_server:commit_index_rpcs(Leader4#{commit_index_resends => {2, 0}}),
+    [N2, N3] = Resent(E5),
+    %% N3 lacks entry 3: not resent to it
+    #{cluster := #{N3 := P3} = C} = Leader0,
+    {_, E6} = ra_server:commit_index_rpcs(
+                Leader0#{cluster => C#{N3 => P3#{next_index => 3,
+                                                 match_index => 2}}}),
+    [N2] = Resent(E6),
+    ok.
 
 base_state(NumServers, MacMod) ->
     Log0 = lists:foldl(fun(E, L) ->
