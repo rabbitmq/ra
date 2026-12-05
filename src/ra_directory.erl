@@ -54,6 +54,14 @@ init(Dir, #{directory := Name,
                                    [{file, Dets},
                                     {auto_save, 500},
                                     {access, read_write}]),
+    %% the file as opened (created, or repaired after an unclean stop) made
+    %% durable, then its name: otherwise a power loss can leave it empty or
+    %% torn, which dets cannot open. dets:sync/1 writes what dets holds;
+    %% sync_file/1 syncs the file, which dets:sync/1 does not do for a table
+    %% with no change (a repaired one)
+    ok = dets:sync(NameRev),
+    ok = ra_lib:sync_file(Dets),
+    ok = ra_lib:sync_dir(Dir),
     _ = dets:foldl(fun({ServerName, UId}, Acc) ->
                            true = ets:insert(Name, {UId, undefined, undefined,
                                                     ServerName, undefined}),
