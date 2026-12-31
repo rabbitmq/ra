@@ -1704,14 +1704,8 @@ handle_effect(_RaftState, {reply, Reply}, {call, From}, State, Actions) ->
     {State, Actions};
 handle_effect(_RaftState, {reply, _From, _Reply}, _EvtType, State, Actions) ->
     {State, Actions};
-handle_effect(leader, {send_snapshot, {_, ToNode} = To, {SnapState, _Id, Term}}, _,
-              #state{server_state = SS0,
-                     monitors = Monitors,
-                     conf = #conf{snapshot_chunk_size = ChunkSize,
-                                  log_id = LogId,
-                                  install_snap_rpc_timeout = InstallSnapTimeout} = Conf}
-              = State,
-              Actions) ->
+handle_effect(leader, {send_snapshot, To, {SnapState, _Id, Term}}, _,
+              #state{server_state = SS0} = State, Actions) ->
     %% A snapshot write may have started before this send was scheduled. Its
     %% completion can discard live entries still needed by the sender.
     case ra_snapshot:pending(ra_log:snapshot_state(maps:get(log, SS0))) of
@@ -1721,9 +1715,7 @@ handle_effect(leader, {send_snapshot, {_, ToNode} = To, {SnapState, _Id, Term}},
             SS = ra_server:update_peer(To, #{status => normal}, SS0),
             {State#state{server_state = SS}, Actions};
         _ ->
-            send_snapshot_effect(To, ToNode, Term, SnapState, ChunkSize,
-                                 InstallSnapTimeout, LogId, Conf, SS0,
-                                 Monitors, State, Actions)
+            send_snapshot_effect(To, Term, SnapState, State, Actions)
     end;
 handle_effect(_, {delete_snapshot, Dir, SnapshotRef}, _, State0, Actions) ->
     %% delete snapshots in separate process
@@ -1853,9 +1845,13 @@ handle_effect(_, {bg_work, FunOrMfa, ErrFun}, _,
 handle_effect(_, _, _, State0, Actions) ->
     {State0, Actions}.
 
-send_snapshot_effect(To, ToNode, Term, SnapState, ChunkSize,
-                     InstallSnapTimeout, LogId, Conf, SS0, Monitors,
-                     State, Actions) ->
+send_snapshot_effect({_, ToNode} = To, Term, SnapState,
+                     #state{server_state = SS0,
+                            monitors = Monitors,
+                            conf = #conf{snapshot_chunk_size = ChunkSize,
+                                         log_id = LogId,
+                                         install_snap_rpc_timeout = InstallSnapTimeout} = Conf}
+                     = State, Actions) ->
     case lists:member(ToNode, [node() | nodes()]) of
         true ->
             %% node is connected

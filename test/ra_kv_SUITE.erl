@@ -383,7 +383,7 @@ snapshot_replication_with_many_live_indexes(_Config) ->
 %% The machine asks for snapshots with [{written, Idx}, no_snapshot_sends],
 %% as rabbit_fifo does. meck holds two calls so that the order is the same
 %% every run: the write of the second snapshot, and the follower's
-%% begin_accept of the first one.
+%% begin_accept of the snapshot sent after that write.
 snapshot_written_during_snapshot_send(_Config) ->
     Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
     Members = [{Kv1, node()}, {Kv2, node()}, {Kv3, node()}],
