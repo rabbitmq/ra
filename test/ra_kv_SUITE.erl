@@ -25,7 +25,8 @@ all_tests() ->
      snapshot_replication,
      snapshot_replication_interrupted,
      snapshot_replication_with_many_live_indexes,
-     snapshot_written_during_snapshot_send
+     snapshot_written_during_snapshot_send,
+     snapshot_sender_stops_on_leader_change
     ].
 
 groups() ->
@@ -462,6 +463,42 @@ snapshot_written_during_snapshot_send(_Config) ->
     %% {badkey, _} and the leader sends S2 after a backoff.
     ?assertMatch(#{snapshots_sent := 1},
                  ra_counters:counters(KvId, [snapshots_sent])),
+    meck:unload(),
+    ra:delete_cluster(Members),
+    ok.
+
+snapshot_sender_stops_on_leader_change(_Config) ->
+    Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
+    Members = [{Kv1, node()}, {Kv2, node()}, {Kv3, node()}],
+    [KvId, KvId2, KvId3] = Members,
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, begin_accept,
+                fun (Dir, Meta) ->
+                        gate(accept, Meta),
+                        meck:passthrough([Dir, Meta])
+                end),
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                     #{members => Members}),
+    ra:transfer_leadership(KvId, KvId),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId} = ra:members(KvId), true end,
+                      100, 50),
+    ok = ra:stop_server(?SYS, KvId3),
+    [{ok, _} = ra_kv:put(KvId, integer_to_binary(I), I, 5000)
+     || I <- lists:seq(1, 64)],
+    _ = take_snapshot_and_wait(KvId),
+    hold(accept),
+    ok = ra:restart_server(?SYS, KvId3),
+    receive {blocked, accept, _} -> ok
+    after 30000 -> ct:fail(snapshot_sender_not_started)
+    end,
+    {ok, #{cluster := #{KvId3 :=
+                         #{status := {sending_snapshot, Sender, _}}}}, _} =
+        ra:member_overview(KvId),
+    ra:transfer_leadership(KvId, KvId2),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId2} = ra:members(KvId2), true end,
+                      100, 50),
+    ok = ra_lib:retry(fun () -> not is_process_alive(Sender) end, 100, 50),
+    release(accept),
     meck:unload(),
     ra:delete_cluster(Members),
     ok.
