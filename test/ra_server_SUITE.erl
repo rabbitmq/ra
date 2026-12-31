@@ -121,6 +121,7 @@ all() ->
      update_release_cursor,
      update_release_cursor_with_written_condition,
      update_release_cursor_with_no_snapshot_sends_condition,
+     snapshot_cursor_waits_for_replication,
 
      follower_heartbeat,
      follower_heartbeat_reply,
@@ -1279,6 +1280,35 @@ update_release_cursor_with_no_snapshot_sends_condition(_Config) ->
     %% Try again - should process immediately
     {State4, _Effects} = ra_server:update_release_cursor(2, some_state, Opts, State3),
     ?assertNot(maps:is_key(pending_release_cursor, State4)),
+    ok.
+
+snapshot_cursor_waits_for_replication(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer0 = maps:get(N2, Cluster0),
+    Peer = Peer0#{status => {sending_snapshot, self(), 0},
+                  match_index => 0,
+                  next_index => 1},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    {State2, []} = ra_server:update_release_cursor(
+                     3, some_state, #{condition => [no_snapshot_sends]},
+                     State1),
+    Result = #install_snapshot_result{term = 5, last_index = 1, last_term = 1},
+    {leader, State3, _} = ra_server:handle_leader({N2, Result}, State2),
+    ?assertMatch(#{pending_release_cursor := {3, _, _},
+                   cluster := #{N2 := #{snapshot_catchup := true}}}, State3),
+    Reply = #append_entries_reply{term = 5, success = true,
+                                  next_index = 3, last_index = 2,
+                                  last_term = 3},
+    {leader, State4, _} = ra_server:handle_leader({N2, Reply}, State3),
+    ?assert(maps:is_key(pending_release_cursor, State4)),
+    Reply2 = Reply#append_entries_reply{next_index = 4,
+                                         last_index = 3, last_term = 5},
+    {leader, State5, _} = ra_server:handle_leader({N2, Reply2}, State4),
+    ?assertNot(maps:is_key(pending_release_cursor, State5)),
+    ?assertNot(maps:is_key(snapshot_catchup,
+                          maps:get(N2, maps:get(cluster, State5)))),
     ok.
 
 candidate_handles_append_entries_rpc(_Config) ->

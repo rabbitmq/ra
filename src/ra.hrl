@@ -70,6 +70,9 @@
                            %% indicates that a snapshot is being sent
                            %% to the peer
                            status := ra_peer_status(),
+                           %% Hold a pending release cursor until a peer that
+                           %% installed a snapshot has caught up to it.
+                           snapshot_catchup => boolean(),
                            machine_version => ra_machine:version()}.
 
 -type ra_cluster() :: #{ra_server_id() => ra_peer_state()}.

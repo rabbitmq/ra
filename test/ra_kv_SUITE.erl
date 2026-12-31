@@ -24,7 +24,8 @@ all_tests() ->
      delete_key,
      snapshot_replication,
      snapshot_replication_interrupted,
-     snapshot_replication_with_many_live_indexes
+     snapshot_replication_with_many_live_indexes,
+     snapshot_written_during_snapshot_send
     ].
 
 groups() ->
@@ -375,3 +376,125 @@ snapshot_replication_with_many_live_indexes(_Config) ->
 
     ra:delete_cluster([KvId, {Kv2, node()}, KvId3]),
     ok.
+
+%% A snapshot whose write started before a snapshot sender was scheduled
+%% must become current before the sender reads its live entries.
+%%
+%% The machine asks for snapshots with [{written, Idx}, no_snapshot_sends],
+%% as rabbit_fifo does. meck holds two calls so that the order is the same
+%% every run: the write of the second snapshot, and the follower's
+%% begin_accept of the first one.
+snapshot_written_during_snapshot_send(_Config) ->
+    Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
+    Members = [{Kv1, node()}, {Kv2, node()}, {Kv3, node()}],
+    [KvId, _, KvId3] = Members,
+    meck:new(ra_kv, [passthrough]),
+    meck:expect(ra_kv, handle_aux,
+                fun (RaState, Type, take_snapshot, Aux0, Int0) ->
+                        {reply, ok, Aux, Int,
+                         [{release_cursor, Idx, Mac, #{condition := Cs}}]} =
+                            meck:passthrough([RaState, Type, take_snapshot,
+                                              Aux0, Int0]),
+                        {reply, ok, Aux, Int,
+                         [{release_cursor, Idx, Mac,
+                           #{condition => Cs ++ [no_snapshot_sends]}}]};
+                    (RaState, Type, Cmd, Aux, Int) ->
+                        meck:passthrough([RaState, Type, Cmd, Aux, Int])
+                end),
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, write,
+                fun (Dir, Meta, Ref, Sync) ->
+                        gate(write, Meta),
+                        meck:passthrough([Dir, Meta, Ref, Sync])
+                end),
+    meck:expect(ra_log_snapshot, begin_accept,
+                fun (Dir, Meta) ->
+                        gate(accept, Meta),
+                        meck:passthrough([Dir, Meta])
+                end),
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                     #{members => Members}),
+    ra:transfer_leadership(KvId, KvId),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId} = ra:members(KvId), true end,
+                      100, 50),
+    ok = ra:stop_server(?SYS, KvId3),
+
+    %% S1: 64 keys, 64 live indexes
+    [{ok, _} = ra_kv:put(KvId, integer_to_binary(I), I, 5000)
+     || I <- lists:seq(1, 64)],
+    S1 = take_snapshot_and_wait(KvId),
+    %% the 32 oldest keys are deleted: their entries are not live in S2
+    [{ok, _} = ra_kv:delete(KvId, integer_to_binary(I), 5000)
+     || I <- lists:seq(1, 32)],
+
+    %% S2 is taken, its write is held: S2 is pending, S1 is current
+    hold(write),
+    ok = ra_kv:take_snapshot(KvId),
+    S2 = receive {blocked, write, #{index := WriteIdx}} -> WriteIdx
+         after 10000 -> ct:fail(snapshot_write_not_started)
+         end,
+    ?assertEqual(S1, snapshot_index(KvId)),
+
+    %% The follower comes back while S2 is still being written.
+    hold(accept),
+    ok = ra:restart_server(?SYS, KvId3),
+    ?assertEqual(0, maps:get(snapshots_sent,
+                             ra_counters:counters(KvId, [snapshots_sent]))),
+
+    release(write),
+    ok = ra_lib:retry(fun () -> snapshot_index(KvId) == S2 end, 100, 50),
+    receive {blocked, accept, #{index := AcceptIdx}} ->
+                ?assertEqual(S2, AcceptIdx)
+    after 30000 -> ct:fail(snapshot_sender_not_started)
+    end,
+    release(accept),
+    %% wait until the follower has caught up with the leader
+    {ok, _} = ra_kv:put(KvId, <<"last">>, 0, 5000),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{last_index := L}}, _} =
+                       ra:member_overview(KvId),
+                   {ok, #{log := #{last_index := F}}, _} =
+                       ra:member_overview(KvId3),
+                   L == F
+           end, 900, 100),
+    %% one send was enough. On main the first send crashes with
+    %% {badkey, _} and the leader sends S2 after a backoff.
+    ?assertMatch(#{snapshots_sent := 1},
+                 ra_counters:counters(KvId, [snapshots_sent])),
+    meck:unload(),
+    ra:delete_cluster(Members),
+    ok.
+
+hold(Gate) ->
+    persistent_term:put({?MODULE, Gate}, self()).
+
+release(Gate) ->
+    persistent_term:put({?MODULE, Gate}, open).
+
+gate(Gate, Meta) ->
+    case persistent_term:get({?MODULE, Gate}, open) of
+        open ->
+            ok;
+        Pid ->
+            Pid ! {blocked, Gate, Meta},
+            ok = ra_lib:retry(fun () ->
+                                      persistent_term:get({?MODULE, Gate})
+                                          == open
+                              end, 10000, 5)
+    end.
+
+take_snapshot_and_wait(KvId) ->
+    ok = ra_kv:take_snapshot(KvId),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{snapshot_index := SnapIdx,
+                                   last_index := LastIdx}}, _} =
+                       ra:member_overview(KvId),
+                   SnapIdx == LastIdx
+           end, 100, 100),
+    snapshot_index(KvId).
+
+snapshot_index(KvId) ->
+    {ok, #{log := #{snapshot_index := SnapIdx}}, _} = ra:member_overview(KvId),
+    SnapIdx.
