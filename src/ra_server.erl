@@ -9,6 +9,9 @@
 -include("ra.hrl").
 -include("ra_server.hrl").
 
+%% Bound log retention if an installed peer never acknowledges catch-up.
+-define(SNAPSHOT_CATCHUP_TIMEOUT_MS, 120000).
+
 -compile(inline_list_funcs).
 
 -elvis([{elvis_style, dont_repeat_yourself, disable}]).
@@ -151,6 +154,7 @@
                   #pre_vote_result{} |
                   #install_snapshot_rpc{} |
                   election_timeout |
+                  snapshot_catchup_timeout |
                   await_condition_timeout |
                   {command, command()} |
                   {commands, [command()]} |
@@ -552,9 +556,9 @@ handle_leader({PeerId, #append_entries_reply{term = Term, success = true,
         #{match_index := MI, next_index := NI} = Peer0 ->
             Peer1 = Peer0#{match_index => max(MI, LastIdx),
                            next_index => max(NI, NextIdx)},
-            Peer = case maps:get(pending_release_cursor, State0, undefined) of
-                       {CursorIndex, _, _}
-                         when max(MI, LastIdx) >= CursorIndex ->
+            Peer = case maps:get(snapshot_catchup, Peer0, undefined) of
+                       {TargetIndex, _} when is_integer(TargetIndex),
+                                             max(MI, LastIdx) >= TargetIndex ->
                            maps:remove(snapshot_catchup, Peer1);
                        _ ->
                            Peer1
@@ -564,13 +568,11 @@ handle_leader({PeerId, #append_entries_reply{term = Term, success = true,
             {State2, Effects0} = evaluate_quorum(State1, Effects00),
             {State3, Effects1} = process_pending_consistent_queries(State2,
                                                                     Effects0),
-            {State4, Effects2} = maybe_emit_pending_release_cursor(
-                                   State3,
-                                   [{next_event, info, pipeline_rpcs} | Effects1]),
-            case State4 of
+            Effects2 = [{next_event, info, pipeline_rpcs} | Effects1],
+            case State3 of
                 #{cluster := #{Id := _}} ->
                     % leader is in the cluster
-                    {leader, State4, Effects2};
+                    {leader, State3, Effects2};
                 #{commit_index := CI,
                   cluster_index_term := {CITIndex, _}}
                   when CI >= CITIndex ->
@@ -580,10 +582,10 @@ handle_leader({PeerId, #append_entries_reply{term = Term, success = true,
                     ?INFO("~ts: leader not in new cluster - goodbye", [LogId]),
                     %% need to make pipelined rpcs here as cannot use next event
                     {State, _, Effects} =
-                        make_pipelined_rpc_effects(State4, Effects2),
+                        make_pipelined_rpc_effects(State3, Effects2),
                     {stop, State, Effects};
                 _ ->
-                    {leader, State4, Effects2}
+                    {leader, State3, Effects2}
             end
     end;
 handle_leader({PeerId, #append_entries_reply{term = Term}},
@@ -790,12 +792,17 @@ handle_leader({PeerId, #install_snapshot_result{last_index = LastIndex}},
                            match_index => LastIndex,
                            commit_index_sent => LastIndex,
                            next_index => LastIndex + 1},
-            Peer = case maps:get(pending_release_cursor, State0, undefined) of
-                       {CursorIndex, _, _} when CursorIndex > LastIndex ->
-                           Peer1#{snapshot_catchup => true};
-                       _ ->
-                           Peer1
-                   end,
+            Target = case maps:get(pending_release_cursor, State0, undefined) of
+                         {CursorIndex, _, Conds} when CursorIndex > LastIndex ->
+                             case lists:member(no_snapshot_sends, Conds) of
+                                 true -> CursorIndex;
+                                 false -> pending
+                             end;
+                         _ ->
+                             pending
+                     end,
+            Peer = Peer1#{snapshot_catchup =>
+                              {Target, erlang:monotonic_time(millisecond)}},
             State1 = put_peer(PeerId, Peer, State0),
 
             %% we can now demonitor the process
@@ -820,6 +827,21 @@ handle_leader(pipeline_rpcs, State0) ->
                   false ->
                       Effects0
               end,
+    {leader, State, Effects};
+handle_leader(snapshot_catchup_timeout, #{cluster := Cluster} = State0) ->
+    Now = erlang:monotonic_time(millisecond),
+    Peers = maps:map(
+              fun (_, Peer) ->
+                      case maps:get(snapshot_catchup, Peer, undefined) of
+                          {_, Started} when Now - Started >=
+                                            ?SNAPSHOT_CATCHUP_TIMEOUT_MS ->
+                              maps:remove(snapshot_catchup, Peer);
+                          _ ->
+                              Peer
+                      end
+              end, Cluster),
+    {State, Effects} = maybe_emit_pending_release_cursor(
+                         State0#{cluster => Peers}, []),
     {leader, State, Effects};
 handle_leader({snapshot_retry_timeout, PeerId},
               #{cfg := #cfg{id = Id},
@@ -2363,8 +2385,9 @@ make_pipelined_rpc_effects(#{cfg := #cfg{id = Id,
                                     commit_index_sent => CommitIndex},
                       NewNumInFlight = NewNextIdx - MatchIdx - 1,
                       %% is there more potentially pipelining
-                      More = More0 orelse (NewNextIdx < NextLogIdx andalso
-                                           NewNumInFlight < MaxPipelineCount),
+                      More = More0 orelse (element(1, Eff) =/= send_snapshot
+                                           andalso NewNextIdx < NextLogIdx
+                                           andalso NewNumInFlight < MaxPipelineCount),
                       {put_peer(PeerId, Peer, S), More, [Eff | Effs]};
                   false ->
                       Acc
@@ -2482,16 +2505,35 @@ log_fold_cache(From, _To, _Cache, Acc) ->
     {ra_server_state(), effects()}.
 update_release_cursor(Index, MacState, #{condition := Conds}, State)
   when is_list(Conds) ->
-    case check_release_cursor_conditions(Conds, State) of
+    State1 = prepare_snapshot_catchup(Index, Conds, State),
+    case check_release_cursor_conditions(Conds, State1) of
         true ->
-            do_update_release_cursor(Index, MacState, State);
+            do_update_release_cursor(Index, MacState, State1);
         false ->
             %% stash until conditions are met
-            {State#{pending_release_cursor => {Index, MacState, Conds}}, []}
+            {State1#{pending_release_cursor => {Index, MacState, Conds}}, []}
     end;
 update_release_cursor(Index, MacState, _Opts, State) ->
     %% no conditions specified, process immediately
     do_update_release_cursor(Index, MacState, State).
+
+prepare_snapshot_catchup(Index, Conds, #{cluster := Cluster} = State) ->
+    case lists:member(no_snapshot_sends, Conds) of
+        true ->
+            Peers = maps:map(
+                      fun (_, #{snapshot_catchup := {pending, Started},
+                                 match_index := MatchIndex} = Peer)
+                            when MatchIndex < Index ->
+                              Peer#{snapshot_catchup => {Index, Started}};
+                          (_, #{snapshot_catchup := {pending, _}} = Peer) ->
+                              maps:remove(snapshot_catchup, Peer);
+                          (_, Peer) ->
+                              Peer
+                      end, Cluster),
+            State#{cluster => Peers};
+        false ->
+            State
+    end.
 
 check_release_cursor_conditions(Conds, State) ->
     lists:all(fun(Cond) -> check_release_cursor_condition(Cond, State) end, Conds).
@@ -2503,7 +2545,7 @@ check_release_cursor_condition(no_snapshot_sends, #{cluster := Cluster}) ->
     not maps:fold(fun(_PeerId, #{status := {sending_snapshot, _, _}}, _Acc) ->
                           true;
                      (_PeerId, #{status := normal,
-                                 snapshot_catchup := true}, _Acc) ->
+                                 snapshot_catchup := {_Target, _Started}}, _Acc) ->
                           true;
                      (_PeerId, _Peer, Acc) ->
                           Acc
@@ -2614,6 +2656,17 @@ update_disconnected_peers(Node, nodeup, #{cluster := Peers} = State) ->
                               when PeerNode == Node ->
                                 %% Node came back up - reset backoff to allow immediate retry
                                 Peer#{status => normal};
+                            (_, Peer) ->
+                                Peer
+                        end, Peers)};
+update_disconnected_peers(Node, nodedown, #{cluster := Peers} = State) ->
+    State#{cluster => maps:map(
+                        fun ({_, PeerNode},
+                             #{status := normal,
+                               snapshot_catchup := _} = Peer)
+                              when PeerNode == Node ->
+                                maps:remove(snapshot_catchup,
+                                            Peer#{status => disconnected});
                             (_, Peer) ->
                                 Peer
                         end, Peers)};

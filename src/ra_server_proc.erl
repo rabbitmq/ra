@@ -60,7 +60,10 @@
 
 -ifdef(TEST).
 -export([leader_call/3,
-         local_call/3]).
+         local_call/3,
+         send_pre_snapshot_entries0/8,
+         send_snapshot_chunks/7,
+         await_snapshot_read/7]).
 -endif.
 
 -define(DEFAULT_BROADCAST_TIME, 100).
@@ -611,10 +614,13 @@ leader(_, tick_timeout,
               commit_rate = CommitRate0} = State0) ->
     {State1, RpcEffs} = make_rpcs(State0),
     ServerState0 = State1#state.server_state,
-    CommitRate = update_commit_rate(CommitRate0, ServerState0, TickTimeMs),
-    Effects = ra_server:tick(ServerState0),
-    ServerState = ra_server:log_tick(ServerState0),
-    {State2, Actions} = ?HANDLE_EFFECTS(RpcEffs ++ Effects ++ [{aux, tick}],
+    {leader, ServerState1, CursorEffs} =
+        ra_server:handle_leader(snapshot_catchup_timeout, ServerState0),
+    CommitRate = update_commit_rate(CommitRate0, ServerState1, TickTimeMs),
+    Effects = ra_server:tick(ServerState1),
+    ServerState = ra_server:log_tick(ServerState1),
+    {State2, Actions} = ?HANDLE_EFFECTS(RpcEffs ++ CursorEffs ++ Effects ++
+                                        [{aux, tick}],
                                         cast, State1#state{server_state = ServerState,
                                                            commit_rate = CommitRate}),
     %% try sending any pending applied notifications again
@@ -1233,10 +1239,7 @@ terminate(Reason, StateName,
                  server_state = ServerState} = State) ->
     ?DEBUG("~ts: terminating with ~w in state ~w",
            [log_id(State), Reason, StateName]),
-    maps:foreach(fun(_, #{status := {sending_snapshot, Pid, _}}) ->
-                         exit(Pid, kill);
-                    (_, _) -> ok
-                 end, ra_server:peers(ServerState)),
+    stop_snapshot_senders(ServerState),
     #{names := #{server_sup := SrvSup,
                  log_meta := MetaName} = Names} =
         ra_server:system_config(ServerState),
@@ -1334,10 +1337,7 @@ handle_enter(RaftState, OldRaftState,
          andalso RaftState =/= leader
          andalso RaftState =/= await_condition of
         true ->
-            maps:foreach(fun(_, #{status := {sending_snapshot, Pid, _}}) ->
-                                 exit(Pid, kill);
-                            (_, _) -> ok
-                         end, ra_server:peers(ServerState0));
+            stop_snapshot_senders(ServerState0);
         false ->
             ok
     end,
@@ -1710,10 +1710,17 @@ handle_effect(leader, {send_snapshot, To, {SnapState, _Id, Term}}, _,
     %% completion can discard live entries still needed by the sender.
     case ra_snapshot:pending(ra_log:snapshot_state(maps:get(log, SS0))) of
         {_, snapshot} ->
-            %% A retry timer has already fired. Let the next replication tick
-            %% retry once the pending snapshot is current.
-            SS = ra_server:update_peer(To, #{status => normal}, SS0),
-            {State#state{server_state = SS}, Actions};
+            #{To := #{status := Status}} = ra_server:peers(SS0),
+            AttemptCount = case Status of
+                               {snapshot_backoff, N} -> N;
+                               normal -> 0
+                           end,
+            SS = ra_server:update_peer(To,
+                                       #{status => {snapshot_backoff,
+                                                     AttemptCount}}, SS0),
+            Retry = {{timeout, {snapshot_retry, To}}, 100,
+                     {snapshot_retry, To}},
+            {State#state{server_state = SS}, [Retry | Actions]};
         _ ->
             send_snapshot_effect(To, Term, SnapState, State, Actions)
     end;
@@ -1850,7 +1857,8 @@ send_snapshot_effect({_, ToNode} = To, Term, SnapState,
                             monitors = Monitors,
                             conf = #conf{snapshot_chunk_size = ChunkSize,
                                          log_id = LogId,
-                                         install_snap_rpc_timeout = InstallSnapTimeout} = Conf}
+                                         install_snap_rpc_timeout = InstallSnapTimeout,
+                                         receive_snapshot_timeout = ReceiveTimeout} = Conf}
                      = State, Actions) ->
     case lists:member(ToNode, [node() | nodes()]) of
         true ->
@@ -1868,10 +1876,17 @@ send_snapshot_effect({_, ToNode} = To, Term, SnapState,
                            end,
             Id = ra_server:id(SS0),
             UId = ra_server:uid(SS0),
+            Parent = self(),
             Pid = spawn(fun () ->
+                                Sender = self(),
+                                _ = spawn(fun () ->
+                                                  watch_snapshot_sender(Parent,
+                                                                        Sender)
+                                          end),
                                 send_snapshots(Id, Term, To,
                                                ChunkSize, InstallSnapTimeout,
-                                               SnapState, Machine, LogId, UId)
+                                               ReceiveTimeout, SnapState,
+                                               Machine, LogId, UId)
                         end),
             ok = incr_counter(Conf, ?C_RA_SRV_SNAPSHOTS_SENT, 1),
             %% update the peer state so that no pipelined entries are sent
@@ -1888,6 +1903,22 @@ send_snapshot_effect({_, ToNode} = To, Term, SnapState,
                    [LogId, To, ToNode]),
             SS = ra_server:update_peer(To, #{status => disconnected}, SS0),
             {State#state{server_state = SS}, Actions}
+    end.
+
+stop_snapshot_senders(ServerState) ->
+    maps:foreach(fun(_, #{status := {sending_snapshot, Pid, _}}) ->
+                         exit(Pid, kill);
+                    (_, _) -> ok
+                 end, ra_server:peers(ServerState)).
+
+watch_snapshot_sender(Parent, Sender) ->
+    ParentRef = erlang:monitor(process, Parent),
+    SenderRef = erlang:monitor(process, Sender),
+    receive
+        {'DOWN', ParentRef, process, Parent, _} ->
+            exit(Sender, kill);
+        {'DOWN', SenderRef, process, Sender, _} ->
+            ok
     end.
 
 send_rpcs(State0) ->
@@ -2141,7 +2172,8 @@ read_entries0(From, Idxs, #state{server_state = #{log := Log}} = State) ->
     {keep_state, State, [{reply, From, {ok, ReadState}}]}.
 
 send_snapshots(Id, Term, {_, ToNode} = To, ChunkSize,
-               InstallTimeout, SnapState, Machine, LogId, UID = UId) ->
+               InstallTimeout, ReceiveTimeout, SnapState, Machine,
+               LogId, UID = UId) ->
     Context = ra_snapshot:context(SnapState, ToNode),
     case ra_snapshot:begin_read(SnapState, Context) of
         {error, Reason} ->
@@ -2164,8 +2196,6 @@ send_snapshots(Id, Term, {_, ToNode} = To, ChunkSize,
                            [LogId, To, TheirMacVer, SnapMacVer]),
                     ok;
                 false ->
-                    ?DEBUG("~ts: sending snapshot at index ~b to ~tw",
-                           [LogId, SnapIdx, To]),
                     RPC = #install_snapshot_rpc{term = Term,
                                                 leader_id = Id,
                                                 chunk_state = {0, init},
@@ -2236,6 +2266,7 @@ send_snapshots(Id, Term, {_, ToNode} = To, ChunkSize,
                                     ra_seq:range(Indexes), To]),
                             try send_pre_snapshot_entries(Id, To, RPC, Indexes,
                                                           InstallTimeout,
+                                                          ReceiveTimeout,
                                                           undefined) of
                                 MaybeFlru ->
                                     _ = maybe_evict_flru(MaybeFlru),
@@ -2294,7 +2325,8 @@ send_snapshot_chunks(RPC0, To, ReadState0, Num, ChunkSize,
 %% This overlaps reading the next chunk with sending the current chunk
 %% to reduce blocking time. Uses lazy chunking to avoid expanding
 %% the entire sequence upfront.
-send_pre_snapshot_entries(Id, To, RPC, Indexes, InstallTimeout, Flru0) ->
+send_pre_snapshot_entries(Id, To, RPC, Indexes, InstallTimeout,
+                          ReceiveTimeout, Flru0) ->
     case ra_seq:list_chunk(16, Indexes) of
         end_of_seq ->
             Flru0;
@@ -2302,13 +2334,14 @@ send_pre_snapshot_entries(Id, To, RPC, Indexes, InstallTimeout, Flru0) ->
             ReqId = gen_statem:send_request(Id,
                                             {local_call, {read_entries, FirstIs}}),
             {Ents, Flru1} = read_snapshot_entries(ReqId, Id, To, RPC,
-                                                  FirstIs, InstallTimeout, Flru0),
+                                                  FirstIs, InstallTimeout,
+                                                  ReceiveTimeout, Flru0),
             send_pre_snapshot_entries0(Id, To, RPC, SeqIter, Ents,
-                                       InstallTimeout, Flru1)
+                                       InstallTimeout, ReceiveTimeout, Flru1)
     end.
 
 send_pre_snapshot_entries0(Id, To, RPC, SeqIter, CurrentEnts,
-                           InstallTimeout, Flru0) ->
+                           InstallTimeout, ReceiveTimeout, Flru0) ->
     case ra_seq:list_chunk(16, SeqIter) of
         end_of_seq ->
             %% Last chunk: just send it, no more reads to start
@@ -2328,14 +2361,17 @@ send_pre_snapshot_entries0(Id, To, RPC, SeqIter, CurrentEnts,
             accept_snapshot_reply(Id, To, Res),
             {NextEnts, Flru1} = read_snapshot_entries(
                                    ReqId, Id, To, RPC, NextIs,
-                                   InstallTimeout, Flru0),
+                                   InstallTimeout, ReceiveTimeout, Flru0),
             send_pre_snapshot_entries0(Id, To, RPC, NextSeqIter, NextEnts,
-                                       InstallTimeout, Flru1)
+                                       InstallTimeout, ReceiveTimeout, Flru1)
     end.
 
-read_snapshot_entries(ReqId, Id, To, RPC, Indexes, Timeout, Flru0) ->
+read_snapshot_entries(ReqId, Id, To, RPC, Indexes, Timeout,
+                      ReceiveTimeout, Flru0) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    ReadPlan = await_snapshot_read(ReqId, Id, To, RPC, Deadline, Timeout),
+    KeepaliveInterval = max(1, min(10000, ReceiveTimeout div 3)),
+    ReadPlan = await_snapshot_read(ReqId, Id, To, RPC, Deadline,
+                                   Timeout, KeepaliveInterval),
     {Reads, Flru} = ra_log:execute_read_plan(ReadPlan, Flru0,
                                              fun (Idx, Term, Cmd) ->
                                                      {Idx, Term, Cmd}
@@ -2345,25 +2381,36 @@ read_snapshot_entries(ReqId, Id, To, RPC, Indexes, Timeout, Flru0) ->
                                                index_mode => binary}),
     {snapshot_entries(Indexes, Reads), Flru}.
 
-await_snapshot_read(ReqId, Id, To, RPC, Deadline, Timeout) ->
+await_snapshot_read(ReqId, Id, To, RPC, Deadline, Timeout,
+                    KeepaliveInterval) ->
     Remaining = Deadline - erlang:monotonic_time(millisecond),
     case Remaining > 0 of
         false ->
             _ = gen_statem:receive_response(ReqId, 0),
             error(read_entries_timeout);
         true ->
-            case gen_statem:wait_response(ReqId, min(Remaining, 10000)) of
+            case gen_statem:wait_response(ReqId,
+                                          min(Remaining, KeepaliveInterval)) of
                 {reply, {ok, ReadPlan}} ->
                     ReadPlan;
                 {error, Reason} ->
                     error(Reason);
                 timeout ->
-                    Keepalive = RPC#install_snapshot_rpc{chunk_state = {0, pre},
-                                                          data = []},
-                    Reply = gen_statem:call(To, Keepalive,
-                                            {dirty_timeout, Timeout}),
-                    accept_snapshot_reply(Id, To, Reply),
-                    await_snapshot_read(ReqId, Id, To, RPC, Deadline, Timeout)
+                    case Deadline - erlang:monotonic_time(millisecond) of
+                        ReadRemaining when ReadRemaining > 0 ->
+                            Keepalive = RPC#install_snapshot_rpc{
+                                          chunk_state = {0, pre}, data = []},
+                            Reply = gen_statem:call(
+                                      To, Keepalive,
+                                      {dirty_timeout,
+                                       min(Timeout, ReadRemaining)}),
+                            accept_snapshot_reply(Id, To, Reply),
+                            await_snapshot_read(ReqId, Id, To, RPC, Deadline,
+                                                Timeout, KeepaliveInterval);
+                        _ ->
+                            _ = gen_statem:receive_response(ReqId, 0),
+                            error(read_entries_timeout)
+                    end
             end
     end.
 
@@ -2512,9 +2559,19 @@ handle_node_status_change(Node, Status, InfoList, RaftState,
                                                            S0),
                   {R, S, E0 ++ E}
           end, {RaftState, ServerState0, []}, Comps),
-    ServerState = ra_server:update_disconnected_peers(Node, Status,
-                                                      ServerState1),
-    {State, Actions} = handle_effects(RaftState, Effects, cast,
+    ServerState2 = ra_server:update_disconnected_peers(Node, Status,
+                                                       ServerState1),
+    {ServerState, CursorEffs} = case RaftState == leader andalso
+                                     Status == nodedown of
+                                    true ->
+                                        {leader, S, E} = ra_server:handle_leader(
+                                                           snapshot_catchup_timeout,
+                                                           ServerState2),
+                                        {S, E};
+                                    false ->
+                                        {ServerState2, []}
+                                end,
+    {State, Actions} = handle_effects(RaftState, Effects ++ CursorEffs, cast,
                                       State0#state{server_state = ServerState,
                                                    monitors = Monitors}),
     {keep_state, State, Actions}.
