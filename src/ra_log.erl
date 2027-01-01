@@ -79,6 +79,8 @@
                        ra_snapshot:kind(),
                        SnapshotSize :: non_neg_integer() | undefined,
                        Duration :: non_neg_integer()} |
+                      {snapshot_error, ra_idxterm(), ra_snapshot:kind(),
+                       term()} |
                       {compaction_result, ra_log_segments:compaction_result()} |
                       major_compaction |
                       {down, pid(), term()}.

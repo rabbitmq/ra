@@ -5,6 +5,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include("ra.hrl").
 
 -define(SYS, default).
 
@@ -24,7 +25,16 @@ all_tests() ->
      delete_key,
      snapshot_replication,
      snapshot_replication_interrupted,
-     snapshot_replication_with_many_live_indexes
+     snapshot_replication_with_many_live_indexes,
+     snapshot_written_during_snapshot_send,
+     snapshot_sender_stops_on_leader_change,
+     snapshot_sender_stops_when_leader_is_killed,
+     snapshot_sender_survives_terminating_leader,
+     snapshot_reply_during_pre_phase,
+     snapshot_reply_during_chunk_phase,
+     snapshot_higher_term_stops_sender,
+     snapshot_read_wait_is_bounded,
+     snapshot_read_response_at_deadline
     ].
 
 groups() ->
@@ -52,6 +62,17 @@ init_per_testcase(TestCase, Config) ->
     DataDir = filename:join(?config(priv_dir, Config), TestCase),
     [{data_dir, DataDir}, {cluster_name, TestCase} | Config].
 
+end_per_testcase(TestCase, _Config)
+  when TestCase == snapshot_written_during_snapshot_send orelse
+       TestCase == snapshot_sender_stops_on_leader_change orelse
+       TestCase == snapshot_sender_stops_when_leader_is_killed orelse
+       TestCase == snapshot_sender_survives_terminating_leader ->
+    release(write),
+    release(accept),
+    meck:unload(),
+    persistent_term:erase({?MODULE, write}),
+    persistent_term:erase({?MODULE, accept}),
+    ok;
 end_per_testcase(_TestCase, _Config) ->
     ok.
 
@@ -375,3 +396,366 @@ snapshot_replication_with_many_live_indexes(_Config) ->
 
     ra:delete_cluster([KvId, {Kv2, node()}, KvId3]),
     ok.
+
+%% A snapshot whose write started before a snapshot sender was scheduled
+%% must become current before the sender reads its live entries.
+%%
+%% The machine asks for snapshots with [{written, Idx}, no_snapshot_sends],
+%% as rabbit_fifo does. meck holds two calls so that the order is the same
+%% every run: the write of the second snapshot, and the follower's
+%% begin_accept of the snapshot sent after that write.
+snapshot_written_during_snapshot_send(_Config) ->
+    Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
+    Members = [{Kv1, node()}, {Kv2, node()}, {Kv3, node()}],
+    [KvId, _, KvId3] = Members,
+    meck:new(ra_kv, [passthrough]),
+    meck:expect(ra_kv, handle_aux,
+                fun (RaState, Type, take_snapshot, Aux0, Int0) ->
+                        {reply, ok, Aux, Int,
+                         [{release_cursor, Idx, Mac, #{condition := Cs}}]} =
+                            meck:passthrough([RaState, Type, take_snapshot,
+                                              Aux0, Int0]),
+                        {reply, ok, Aux, Int,
+                         [{release_cursor, Idx, Mac,
+                           #{condition => Cs ++ [no_snapshot_sends]}}]};
+                    (RaState, Type, Cmd, Aux, Int) ->
+                        meck:passthrough([RaState, Type, Cmd, Aux, Int])
+                end),
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, write,
+                fun (Dir, Meta, Ref, Sync) ->
+                        gate(write, Meta),
+                        meck:passthrough([Dir, Meta, Ref, Sync])
+                end),
+    meck:expect(ra_log_snapshot, begin_accept,
+                fun (Dir, Meta) ->
+                        gate(accept, Meta),
+                        meck:passthrough([Dir, Meta])
+                end),
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                     #{members => Members}),
+    ra:transfer_leadership(KvId, KvId),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId} = ra:members(KvId), true end,
+                      100, 50),
+    ok = ra:stop_server(?SYS, KvId3),
+
+    %% S1: 64 keys, 64 live indexes
+    [{ok, _} = ra_kv:put(KvId, integer_to_binary(I), I, 5000)
+     || I <- lists:seq(1, 64)],
+    S1 = take_snapshot_and_wait(KvId),
+    %% the 32 oldest keys are deleted: their entries are not live in S2
+    [{ok, _} = ra_kv:delete(KvId, integer_to_binary(I), 5000)
+     || I <- lists:seq(1, 32)],
+
+    %% S2 is taken, its write is held: S2 is pending, S1 is current
+    hold(write),
+    ok = ra_kv:take_snapshot(KvId),
+    S2 = receive {blocked, write, #{index := WriteIdx}} -> WriteIdx
+         after 10000 -> ct:fail(snapshot_write_not_started)
+         end,
+    ?assertEqual(S1, snapshot_index(KvId)),
+
+    %% The follower comes back while S2 is still being written.
+    hold(accept),
+    ok = ra:restart_server(?SYS, KvId3),
+    ok = ra_lib:retry(
+           fun () ->
+                   case ra:member_overview(KvId) of
+                       {ok, #{cluster := #{KvId3 :=
+                                  #{status := {snapshot_backoff, 0},
+                                    snapshot_waiting_for_write := true}}}, _} ->
+                           true;
+                       _ ->
+                           false
+                   end
+           end, 100, 50),
+    PutResult = ra_kv:put(KvId, <<"during-write">>, 1, 5000),
+    ?assertEqual(0, maps:get(snapshots_sent,
+                             ra_counters:counters(KvId, [snapshots_sent]))),
+    release(write),
+    ?assertMatch({ok, _}, PutResult),
+    ok = ra_lib:retry(fun () -> snapshot_index(KvId) == S2 end, 100, 50),
+    receive {blocked, accept, #{index := AcceptIdx}} ->
+                ?assertEqual(S2, AcceptIdx)
+    after 30000 -> ct:fail(snapshot_sender_not_started)
+    end,
+    release(accept),
+    %% wait until the follower has caught up with the leader
+    {ok, _} = ra_kv:put(KvId, <<"last">>, 0, 5000),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{last_index := L}}, _} =
+                       ra:member_overview(KvId),
+                   {ok, #{log := #{last_index := F}}, _} =
+                       ra:member_overview(KvId3),
+                   L == F
+           end, 900, 100),
+    %% one send was enough. On main the first send crashes with
+    %% {badkey, _} and the leader sends S2 after a backoff.
+    ?assertMatch(#{snapshots_sent := 1},
+                 ra_counters:counters(KvId, [snapshots_sent])),
+    ra:delete_cluster(Members),
+    ok.
+
+snapshot_sender_stops_on_leader_change(_Config) ->
+    Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
+    Members = [{Kv1, node()}, {Kv2, node()}, {Kv3, node()}],
+    [KvId, KvId2, KvId3] = Members,
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, begin_accept,
+                fun (Dir, Meta) ->
+                        gate(accept, Meta),
+                        meck:passthrough([Dir, Meta])
+                end),
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                     #{members => Members}),
+    ra:transfer_leadership(KvId, KvId),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId} = ra:members(KvId), true end,
+                      100, 50),
+    ok = ra:stop_server(?SYS, KvId3),
+    [{ok, _} = ra_kv:put(KvId, integer_to_binary(I), I, 5000)
+     || I <- lists:seq(1, 64)],
+    _ = take_snapshot_and_wait(KvId),
+    hold(accept),
+    ok = ra:restart_server(?SYS, KvId3),
+    receive {blocked, accept, _} -> ok
+    after 30000 -> ct:fail(snapshot_sender_not_started)
+    end,
+    {ok, #{cluster := #{KvId3 :=
+                         #{status := {sending_snapshot, Sender, _}}}}, _} =
+        ra:member_overview(KvId),
+    ra:transfer_leadership(KvId, KvId2),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId2} = ra:members(KvId2), true end,
+                      100, 50),
+    ok = ra_lib:retry(fun () -> not is_process_alive(Sender) end, 100, 50),
+    release(accept),
+    ra:delete_cluster(Members),
+    ok.
+
+snapshot_sender_stops_when_leader_is_killed(_Config) ->
+    Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
+    Members = [{Kv1, node()}, {Kv2, node()}, {Kv3, node()}],
+    [KvId, _, KvId3] = Members,
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, begin_accept,
+                fun (Dir, Meta) ->
+                        gate(accept, Meta),
+                        meck:passthrough([Dir, Meta])
+                end),
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                     #{members => Members}),
+    ra:transfer_leadership(KvId, KvId),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId} = ra:members(KvId), true end,
+                      100, 50),
+    ok = ra:stop_server(?SYS, KvId3),
+    [{ok, _} = ra_kv:put(KvId, integer_to_binary(I), I, 5000)
+     || I <- lists:seq(1, 64)],
+    _ = take_snapshot_and_wait(KvId),
+    hold(accept),
+    ok = ra:restart_server(?SYS, KvId3),
+    receive {blocked, accept, _} -> ok
+    after 30000 -> ct:fail(snapshot_sender_not_started)
+    end,
+    {ok, #{cluster := #{KvId3 :=
+                         #{status := {sending_snapshot, Sender, _}}}}, _} =
+        ra:member_overview(KvId),
+    Leader = whereis(Kv1),
+    exit(Leader, kill),
+    ok = ra_lib:retry(fun () -> not is_process_alive(Leader) end, 100, 50),
+    ok = ra_lib:retry(fun () -> not is_process_alive(Sender) end, 100, 50),
+    release(accept),
+    ra:delete_cluster(Members),
+    ok.
+
+snapshot_sender_survives_terminating_leader(_Config) ->
+    Kv1 = ?KV(1), Kv2 = ?KV(2), Kv3 = ?KV(3),
+    Members = [{Kv1, node()}, {Kv2, node()}, {Kv3, node()}],
+    [KvId, _, KvId3] = Members,
+    meck:new(ra_log_snapshot, [passthrough]),
+    meck:expect(ra_log_snapshot, begin_accept,
+                fun (Dir, Meta) ->
+                        gate(accept, Meta),
+                        meck:passthrough([Dir, Meta])
+                end),
+    {ok, _, _} = ra_kv:start_cluster(?SYS, ?FUNCTION_NAME,
+                                     #{members => Members}),
+    ra:transfer_leadership(KvId, KvId),
+    ok = ra_lib:retry(fun () -> {ok, _, KvId} = ra:members(KvId), true end,
+                      100, 50),
+    ok = ra:stop_server(?SYS, KvId3),
+    [{ok, _} = ra_kv:put(KvId, integer_to_binary(I), I, 5000)
+     || I <- lists:seq(1, 64)],
+    _ = take_snapshot_and_wait(KvId),
+    hold(accept),
+    ok = ra:restart_server(?SYS, KvId3),
+    receive {blocked, accept, _} -> ok
+    after 30000 -> ct:fail(snapshot_sender_not_started)
+    end,
+    {ok, #{cluster := #{KvId3 :=
+                         #{status := {sending_snapshot, Sender, _}}}}, _} =
+        ra:member_overview(KvId),
+    {ok, KvId} = ra:delete_cluster(Members, 5000),
+    ok = ra_lib:retry(
+           fun () ->
+                   case ets:lookup(ra_state, Kv1) of
+                       [{Kv1, terminating_leader, _}] -> true;
+                       _ -> false
+                   end
+           end, 100, 50),
+    ?assert(is_process_alive(Sender)),
+    release(accept),
+    ok = ra_lib:retry(fun () -> not is_process_alive(Sender) end, 100, 50),
+    ok.
+
+snapshot_reply_during_pre_phase(_Config) ->
+    Reply = #append_entries_reply{term = 5, success = false,
+                                  last_index = 9, next_index = 10},
+    To = snapshot_reply_receiver(Reply),
+    RPC = #install_snapshot_rpc{term = 5, leader_id = self(),
+                                meta = #{index => 10}},
+    try
+        ?assertException(exit, {shutdown, snapshot_receiver_left},
+                         ra_server_proc:send_pre_snapshot_entries0(
+                           self(), To, RPC, [], [{1, 1, test}],
+                           1000, 30000, undefined)),
+        receive {'$gen_cast', {To, Reply}} -> ok
+        after 1000 -> ct:fail(snapshot_reply_not_forwarded)
+        end
+    after
+        exit(To, kill)
+    end.
+
+snapshot_reply_during_chunk_phase(_Config) ->
+    Reply = #append_entries_reply{term = 5, success = false,
+                                  last_index = 10, next_index = 11},
+    To = snapshot_reply_receiver(Reply),
+    RPC = #install_snapshot_rpc{term = 5, leader_id = self(),
+                                meta = #{index => 10}},
+    try
+        meck:new(ra_snapshot, [passthrough]),
+        meck:expect(ra_snapshot, read_chunk,
+                    fun (_, _, _) -> {ok, <<"chunk">>, last} end),
+        ?assertException(exit, normal,
+                         ra_server_proc:send_snapshot_chunks(
+                           RPC, To, undefined, 1, 1024, 1000, undefined)),
+        receive {'$gen_cast', {To, Reply}} -> ok
+        after 1000 -> ct:fail(snapshot_reply_not_forwarded)
+        end
+    after
+        exit(To, kill),
+        meck:unload(ra_snapshot)
+    end.
+
+snapshot_higher_term_stops_sender(_Config) ->
+    Reply = #install_snapshot_result{term = 6, last_index = 10,
+                                     last_term = 5},
+    To = snapshot_reply_receiver(Reply),
+    RPC = #install_snapshot_rpc{term = 5, leader_id = self(),
+                                meta = #{index => 10}},
+    try
+        ?assertException(exit, normal,
+                         ra_server_proc:send_pre_snapshot_entries0(
+                           self(), To, RPC, [], [{1, 1, test}],
+                           1000, 30000, undefined)),
+        receive {'$gen_cast', {To, Reply}} -> ok
+        after 1000 -> ct:fail(snapshot_reply_not_forwarded)
+        end
+    after
+        exit(To, kill)
+    end.
+
+snapshot_read_wait_is_bounded(_Config) ->
+    Test = self(),
+    Leader = spawn(fun () ->
+                           receive {'$gen_call', _, _} ->
+                                       receive stop -> ok end
+                           end
+                   end),
+    To = spawn(fun ReplyLoop() ->
+                       receive {'$gen_call', From, Request} ->
+                                   Test ! {keepalive, Request},
+                                   gen_statem:reply(From,
+                                                    #install_snapshot_result{}),
+                                   ReplyLoop()
+                       end
+               end),
+    try
+        ReqId = gen_statem:send_request(Leader, read_entries),
+        RPC = #install_snapshot_rpc{leader_id = Test},
+        Deadline = erlang:monotonic_time(millisecond) + 100,
+        {Micros, _} = timer:tc(
+                        fun () ->
+                                ?assertException(error, read_entries_timeout,
+                                                 ra_server_proc:await_snapshot_read(
+                                                   ReqId, Test, To, RPC,
+                                                   Deadline, 1000, 20))
+                        end),
+        ?assert(Micros < 500000),
+        receive {keepalive, #install_snapshot_rpc{chunk_state = {0, pre},
+                                                  data = []}} -> ok
+        after 1000 -> ct:fail(snapshot_keepalive_not_sent)
+        end
+    after
+        exit(Leader, kill),
+        exit(To, kill)
+    end.
+
+snapshot_read_response_at_deadline(_Config) ->
+    Test = self(),
+    Leader = spawn(fun () ->
+                           receive {'$gen_call', From, _} ->
+                                       gen_statem:reply(From, {ok, read_plan}),
+                                       Test ! replied
+                           end
+                   end),
+    ReqId = gen_statem:send_request(Leader, read_entries),
+    receive replied -> ok
+    after 1000 -> ct:fail(read_response_not_sent)
+    end,
+    Deadline = erlang:monotonic_time(millisecond) - 1,
+    ?assertEqual(read_plan,
+                 ra_server_proc:await_snapshot_read(
+                   ReqId, Test, Test, #install_snapshot_rpc{},
+                   Deadline, 1000, 20)),
+    ok.
+
+snapshot_reply_receiver(Reply) ->
+    spawn(fun () ->
+                  receive {'$gen_call', From, _} ->
+                              gen_statem:reply(From, Reply),
+                              receive stop -> ok end
+                  end
+          end).
+
+hold(Gate) ->
+    persistent_term:put({?MODULE, Gate}, self()).
+
+release(Gate) ->
+    persistent_term:put({?MODULE, Gate}, open).
+
+gate(Gate, Meta) ->
+    case persistent_term:get({?MODULE, Gate}, open) of
+        open ->
+            ok;
+        Pid ->
+            Pid ! {blocked, Gate, Meta},
+            ok = ra_lib:retry(fun () ->
+                                      persistent_term:get({?MODULE, Gate}, open)
+                                          == open
+                              end, 10000, 5)
+    end.
+
+take_snapshot_and_wait(KvId) ->
+    ok = ra_kv:take_snapshot(KvId),
+    ok = ra_lib:retry(
+           fun () ->
+                   {ok, #{log := #{snapshot_index := SnapIdx,
+                                   last_index := LastIdx}}, _} =
+                       ra:member_overview(KvId),
+                   SnapIdx == LastIdx
+           end, 100, 100),
+    snapshot_index(KvId).
+
+snapshot_index(KvId) ->
+    {ok, #{log := #{snapshot_index := SnapIdx}}, _} = ra:member_overview(KvId),
+    SnapIdx.

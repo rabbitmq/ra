@@ -121,6 +121,12 @@ all() ->
      update_release_cursor,
      update_release_cursor_with_written_condition,
      update_release_cursor_with_no_snapshot_sends_condition,
+     snapshot_cursor_waits_for_replication,
+     snapshot_cursor_after_install,
+     snapshot_cursor_released_when_peer_disappears,
+     snapshot_cursor_holds_suspended_peer,
+     snapshot_cursor_already_installed,
+     snapshot_cursor_released_by_failed_aer,
 
      follower_heartbeat,
      follower_heartbeat_reply,
@@ -146,7 +152,11 @@ all() ->
      persist_last_applied_with_unwritten,
 
      snapshot_sender_exponential_backoff,
+     snapshot_sender_up_to_date_finishes_without_retry,
+     snapshot_sender_up_to_date_holds_future_cursor,
      snapshot_backoff_prevents_immediate_retry,
+     snapshot_backoff_skips_unneeded_snapshot,
+     snapshot_waiting_for_write_resumes_on_completion,
      snapshot_backoff_reset_on_nodeup,
      snapshot_sender_down_triggers_pending_release_cursor
     ].
@@ -1279,6 +1289,143 @@ update_release_cursor_with_no_snapshot_sends_condition(_Config) ->
     %% Try again - should process immediately
     {State4, _Effects} = ra_server:update_release_cursor(2, some_state, Opts, State3),
     ?assertNot(maps:is_key(pending_release_cursor, State4)),
+    ok.
+
+snapshot_cursor_waits_for_replication(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer0 = maps:get(N2, Cluster0),
+    Peer = Peer0#{status => {sending_snapshot, self(), 0},
+                  match_index => 0,
+                  next_index => 1},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    {State2, []} = ra_server:update_release_cursor(
+                     3, some_state, #{condition => [no_snapshot_sends]},
+                     State1),
+    Result = #install_snapshot_result{term = 5, last_index = 1, last_term = 1},
+    {leader, State3, _} = ra_server:handle_leader({N2, Result}, State2),
+    ?assertMatch(#{pending_release_cursor := {3, _, _},
+                   cluster := #{N2 := #{snapshot_catchup := {3, _}}}}, State3),
+    Reply = #append_entries_reply{term = 5, success = true,
+                                  next_index = 3, last_index = 2,
+                                  last_term = 3},
+    {leader, State4, _} = ra_server:handle_leader({N2, Reply}, State3),
+    ?assert(maps:is_key(pending_release_cursor, State4)),
+    {State4a, []} = ra_server:update_release_cursor(
+                      4, some_state, #{condition => [no_snapshot_sends]},
+                      State4),
+    ?assertMatch(#{pending_release_cursor := {4, _, _},
+                   cluster := #{N2 := #{snapshot_catchup := {4, _}}}}, State4a),
+    Reply2 = Reply#append_entries_reply{next_index = 4,
+                                         last_index = 3, last_term = 5},
+    {leader, State5, _} = ra_server:handle_leader({N2, Reply2}, State4a),
+    ?assert(maps:is_key(pending_release_cursor, State5)),
+    Reply3 = Reply#append_entries_reply{next_index = 5,
+                                         last_index = 4, last_term = 5},
+    {leader, State6, _} = ra_server:handle_leader({N2, Reply3}, State5),
+    ?assertNot(maps:is_key(pending_release_cursor, State6)),
+    ?assertNot(maps:is_key(snapshot_catchup,
+                           maps:get(N2, maps:get(cluster, State6)))),
+    ok.
+
+snapshot_cursor_after_install(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer = (maps:get(N2, Cluster0))#{status => {sending_snapshot, self(), 0}},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    Result = #install_snapshot_result{term = 5, last_index = 1, last_term = 1},
+    {leader, State2, _} = ra_server:handle_leader({N2, Result}, State1),
+    ?assertMatch(#{cluster := #{N2 := #{snapshot_catchup := {pending, _}}}},
+                 State2),
+    {State3, []} = ra_server:update_release_cursor(
+                     3, some_state, #{condition => [no_snapshot_sends]},
+                     State2),
+    ?assertMatch(#{pending_release_cursor := {3, _, _},
+                   cluster := #{N2 := #{snapshot_catchup := {3, _}}}}, State3),
+    ok.
+
+snapshot_cursor_released_when_peer_disappears(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer = (maps:get(N2, Cluster0))#{status => normal,
+                                    snapshot_catchup =>
+                                        {3, erlang:monotonic_time(millisecond)}},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    {State2, []} = ra_server:update_release_cursor(
+                     3, some_state, #{condition => [no_snapshot_sends]},
+                     State1),
+    State3 = ra_server:update_disconnected_peers(node(), nodedown, State2),
+    {leader, State4, _} = ra_server:handle_leader(snapshot_catchup_timeout,
+                                                  State3),
+    ?assertNot(maps:is_key(pending_release_cursor, State4)),
+    ?assertMatch(#{cluster := #{N2 := #{status := normal}}}, State4),
+    ExpiredPeer = Peer#{snapshot_catchup =>
+                            {3, erlang:monotonic_time(millisecond) - 120001}},
+    State5 = State2#{cluster => Cluster0#{N2 => ExpiredPeer}},
+    {leader, State6, _} = ra_server:handle_leader(snapshot_catchup_timeout,
+                                                  State5),
+    ?assertNot(maps:is_key(pending_release_cursor, State6)),
+    ok.
+
+snapshot_cursor_holds_suspended_peer(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer = (maps:get(N2, Cluster0))#{status => suspended,
+                                    match_index => 1,
+                                    snapshot_catchup =>
+                                        {3, erlang:monotonic_time(millisecond)}},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    {State2, []} = ra_server:update_release_cursor(
+                     3, some_state, #{condition => [no_snapshot_sends]},
+                     State1),
+    ?assert(maps:is_key(pending_release_cursor, State2)),
+    State3 = ra_server:update_disconnected_peers(node(), nodedown, State2),
+    {leader, State4, _} = ra_server:handle_leader(snapshot_catchup_timeout,
+                                                  State3),
+    ?assertNot(maps:is_key(pending_release_cursor, State4)),
+    ?assertMatch(#{cluster := #{N2 := #{status := suspended}}}, State4),
+    ok.
+
+snapshot_cursor_already_installed(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer = (maps:get(N2, Cluster0))#{status =>
+                                         {sending_snapshot, self(), 0}},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    {State2, []} = ra_server:update_release_cursor(
+                     2, some_state, #{condition => [no_snapshot_sends]},
+                     State1),
+    Result = #install_snapshot_result{term = 5, last_index = 2,
+                                      last_term = 3},
+    {leader, State3, _} = ra_server:handle_leader({N2, Result}, State2),
+    ?assertNot(maps:is_key(pending_release_cursor, State3)),
+    ok.
+
+snapshot_cursor_released_by_failed_aer(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer = (maps:get(N2, Cluster0))#{status => normal,
+                                    match_index => 1,
+                                    next_index => 2,
+                                    snapshot_catchup =>
+                                        {2, erlang:monotonic_time(millisecond)}},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    {State2, []} = ra_server:update_release_cursor(
+                     2, some_state, #{condition => [no_snapshot_sends]},
+                     State1),
+    Reply = #append_entries_reply{term = 5, success = false,
+                                  next_index = 3, last_index = 2,
+                                  last_term = 3},
+    {leader, State3, _} = ra_server:handle_leader({N2, Reply}, State2),
+    ?assertNot(maps:is_key(pending_release_cursor, State3)),
+    ?assertNot(maps:is_key(snapshot_catchup,
+                           maps:get(N2, maps:get(cluster, State3)))),
     ok.
 
 candidate_handles_append_entries_rpc(_Config) ->
@@ -4416,18 +4563,87 @@ snapshot_sender_exponential_backoff(_Config) ->
     #{cluster := #{N2 := #{status := normal}}} = State8,
     ok.
 
+snapshot_sender_up_to_date_finishes_without_retry(_Config) ->
+    N2 = ?N2,
+    Sender = spawn(fun () -> receive stop -> ok end end),
+    try
+        State0 = base_state(3, ?FUNCTION_NAME),
+        #{cluster := Cluster0} = State0,
+        Peer = (maps:get(N2, Cluster0))#{status =>
+                                             {sending_snapshot, Sender, 0},
+                                         match_index => 1,
+                                         next_index => 2},
+        State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+        Reply = #append_entries_reply{term = 5, success = false,
+                                      last_index = 3, next_index = 4,
+                                      last_term = 5},
+        {leader, State2, _} = ra_server:handle_leader({N2, Reply}, State1),
+        {leader, State3, Effects} =
+            ra_server:handle_down(leader, snapshot_sender, Sender, normal,
+                                  State2),
+        ?assertMatch(#{cluster := #{N2 := #{status := normal,
+                                            match_index := 3,
+                                            next_index := 4}}}, State3),
+        ?assertNot(lists:any(fun ({start_snapshot_retry_timer, PeerId, _})
+                                   when PeerId == N2 -> true;
+                                 (_) -> false
+                             end, Effects)),
+        {leader, State3, []} =
+            ra_server:handle_leader({snapshot_retry_timeout, N2}, State3),
+        ok
+    after
+        exit(Sender, kill)
+    end.
+
+snapshot_sender_up_to_date_holds_future_cursor(_Config) ->
+    N2 = ?N2,
+    Sender = spawn(fun () -> receive stop -> ok end end),
+    try
+        State0 = base_state(3, ?FUNCTION_NAME),
+        #{cluster := Cluster0} = State0,
+        Peer = (maps:get(N2, Cluster0))#{status =>
+                                             {sending_snapshot, Sender, 0},
+                                         match_index => 1,
+                                         next_index => 2},
+        State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+        {State2, []} = ra_server:update_release_cursor(
+                         4, some_state,
+                         #{condition => [no_snapshot_sends]}, State1),
+        meck:expect(ra_log, snapshot_index_term, fun (_) -> {3, 5} end),
+        Reply = #append_entries_reply{term = 5, success = false,
+                                      last_index = 3, next_index = 4,
+                                      last_term = 5},
+        {leader, State3, _} = ra_server:handle_leader({N2, Reply}, State2),
+        {leader, State4, _} =
+            ra_server:handle_down(leader, snapshot_sender, Sender, normal,
+                                  State3),
+        ?assertMatch(#{pending_release_cursor := {4, _, _},
+                       cluster := #{N2 := #{status := normal,
+                                             snapshot_catchup := {4, _}}}},
+                     State4),
+        Ack = #append_entries_reply{term = 5, success = true,
+                                    last_index = 4, next_index = 5,
+                                    last_term = 5},
+        {leader, State5, _} = ra_server:handle_leader({N2, Ack}, State4),
+        ?assertNot(maps:is_key(pending_release_cursor, State5)),
+        ok
+    after
+        exit(Sender, kill)
+    end.
+
 snapshot_backoff_prevents_immediate_retry(_Config) ->
-    %% Test that retry timeout emits send_snapshot effect while keeping
-    %% the backoff status (so effect handler can read attempt count)
+    %% A peer behind the current snapshot still needs a snapshot on retry.
     N2 = ?N2,
     State0 = base_state(3, ?FUNCTION_NAME),
     #{cluster := Cluster0} = State0,
     %% Set up N2 with snapshot_backoff status
     Peer2 = maps:get(N2, Cluster0),
-    Cluster1 = Cluster0#{N2 => Peer2#{status => {snapshot_backoff, 2}}},
+    Cluster1 = Cluster0#{N2 => Peer2#{status => {snapshot_backoff, 2},
+                                     next_index => 2, match_index => 1}},
     State1 = State0#{cluster => Cluster1},
 
     %% Handle the retry timeout
+    meck:expect(ra_log, snapshot_index_term, fun (_) -> {3, 5} end),
     {leader, State2, Effects} =
         ra_server:handle_leader({snapshot_retry_timeout, N2}, State1),
 
@@ -4448,6 +4664,52 @@ snapshot_backoff_prevents_immediate_retry(_Config) ->
         ra_server:handle_leader({snapshot_retry_timeout, UnknownPeer}, State3),
     ok.
 
+snapshot_backoff_skips_unneeded_snapshot(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer = (maps:get(N2, Cluster0))#{status => {snapshot_backoff, 2},
+                                    match_index => 3,
+                                    next_index => 4},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    {leader, State2, Effects} =
+        ra_server:handle_leader({snapshot_retry_timeout, N2}, State1),
+    ?assertNot(lists:any(fun ({send_snapshot, PeerId, _}) when PeerId == N2 ->
+                                 true;
+                             (_) -> false
+                         end, Effects)),
+    ?assertMatch(#{cluster := #{N2 := #{status := normal}}}, State2),
+    ok.
+
+snapshot_waiting_for_write_resumes_on_completion(_Config) ->
+    N2 = ?N2,
+    State0 = base_state(3, ?FUNCTION_NAME),
+    #{cluster := Cluster0} = State0,
+    Peer = (maps:get(N2, Cluster0))#{status => {snapshot_backoff, 0},
+                                    next_index => 2,
+                                    match_index => 1,
+                                    snapshot_waiting_for_write => true},
+    State1 = State0#{cluster => Cluster0#{N2 => Peer}},
+    meck:expect(ra_log, handle_event,
+                fun (_, Log) -> {Log, []} end),
+    meck:expect(ra_log, snapshot_index_term, fun (_) -> {3, 5} end),
+    meck:expect(ra_snapshot, pending, fun (_) -> undefined end),
+    Event = {snapshot_written, {3, 5}, [], snapshot, 0, 0},
+    {leader, State2, Effects} =
+        ra_server:handle_leader({ra_log_event, Event}, State1),
+    ?assertMatch(#{cluster := #{N2 := #{status := {snapshot_backoff, 0}}}},
+                 State2),
+    ?assert(lists:any(fun ({send_snapshot, PeerId, _}) -> PeerId == N2;
+                         (_) -> false
+                      end, Effects)),
+    Error = {snapshot_error, {3, 5}, snapshot, write_failed},
+    {leader, _, ErrorEffects} =
+        ra_server:handle_leader({ra_log_event, Error}, State1),
+    ?assert(lists:any(fun ({send_snapshot, PeerId, _}) -> PeerId == N2;
+                         (_) -> false
+                      end, ErrorEffects)),
+    ok.
+
 snapshot_backoff_reset_on_nodeup(_Config) ->
     %% Test that snapshot_backoff status is reset when node comes back up
     N2 = ?N2,
@@ -4455,7 +4717,9 @@ snapshot_backoff_reset_on_nodeup(_Config) ->
     #{cluster := Cluster0} = State0,
     %% Set up N2 with snapshot_backoff status
     Peer2 = maps:get(N2, Cluster0),
-    Cluster1 = Cluster0#{N2 => Peer2#{status => {snapshot_backoff, 3}}},
+    Cluster1 = Cluster0#{N2 => Peer2#{status => {snapshot_backoff, 3},
+                                     snapshot_catchup => {3, 0},
+                                     snapshot_waiting_for_write => true}},
     State1 = State0#{cluster => Cluster1},
 
     %% Simulate nodeup for N2's node
@@ -4463,6 +4727,9 @@ snapshot_backoff_reset_on_nodeup(_Config) ->
 
     %% Peer status should be reset to normal
     #{cluster := #{N2 := #{status := normal}}} = State2,
+    ResetPeer = maps:get(N2, maps:get(cluster, State2)),
+    ?assertNot(maps:is_key(snapshot_catchup, ResetPeer)),
+    ?assertNot(maps:is_key(snapshot_waiting_for_write, ResetPeer)),
 
     %% Test that disconnected status is also reset
     Cluster2 = Cluster0#{N2 => Peer2#{status => disconnected}},
