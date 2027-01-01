@@ -1534,12 +1534,25 @@ snapshot_installation_target_already_has_snapshot(Config) ->
      end || N <- lists:seq(1, 2500)],
     {ok, _, _} = ra:process_command(Leader, deq),
 
+    Test = self(),
+    meck:new(ra_log_snapshot_state, [passthrough]),
+    meck:expect(ra_log_snapshot_state, read,
+                fun (Table, UId) ->
+                        case meck:passthrough([Table, UId]) of
+                            {UId, Idx, Smallest, _Live} ->
+                                {UId, Idx, Smallest, []};
+                            Other ->
+                                Other
+                        end
+                end),
     meck:new(ra_server, [passthrough]),
     %% simulate the target already being at or ahead of the snapshot index:
     %% it rejects the install_snapshot_rpc with an append_entries_reply
     meck:expect(ra_server, handle_follower,
                 fun (#install_snapshot_rpc{term = T,
+                                           chunk_state = Phase,
                                            meta = #{index := Idx}}, State) ->
+                        Test ! {snapshot_phase, Phase},
                         Reply = #append_entries_reply{term = T,
                                                       success = false,
                                                       next_index = Idx + 1,
@@ -1552,27 +1565,45 @@ snapshot_installation_target_already_has_snapshot(Config) ->
     %% wrap handle_leader so its calls are captured in the meck history
     meck:expect(ra_server, handle_leader,
                 fun (A, B) -> meck:passthrough([A, B]) end),
+    meck:expect(ra_server, handle_down,
+                fun (RaftState, Component, Pid, Info, State) ->
+                        case Component of
+                            snapshot_sender -> Test ! {snapshot_sender_down, Info};
+                            _ -> ok
+                        end,
+                        meck:passthrough([RaftState, Component, Pid, Info,
+                                          State])
+                end),
 
-    %% catchup will attempt to send a snapshot which the target rejects
-    ok = ra:restart_server(?SYS, Down),
-
-    %% the rejecting reply must reach the leader's handle_leader (i.e. the
-    %% sender forwarded it rather than crashing)
-    ForwardedToLeader =
-        fun () ->
-                lists:any(
-                  fun ({_P, {ra_server, handle_leader,
-                             [{Peer, #append_entries_reply{last_term = LT}} | _]},
-                        _R})
-                        when Peer == Down andalso LT == Sentinel ->
-                          true;
-                      (_) ->
-                          false
-                  end, meck:history(ra_server))
+    try
+        %% No live indexes means the sender must start with a chunk, not init.
+        ok = ra:restart_server(?SYS, Down),
+        receive {snapshot_phase, {1, _}} -> ok;
+                {snapshot_phase, Phase} -> ct:fail({unexpected_phase, Phase})
+        after 30000 -> ct:fail(snapshot_not_sent)
         end,
-    ?assert(try_n_times(ForwardedToLeader, 100)),
-
-    meck:unload(ra_server),
+        %% The rejection must reach the leader, and the sender must finish
+        %% normally so a stale backoff timer cannot restart the snapshot.
+        ForwardedToLeader =
+            fun () ->
+                    lists:any(
+                      fun ({_P, {ra_server, handle_leader,
+                                 [{Peer, #append_entries_reply{last_term = LT}}
+                                  | _]}, _R})
+                            when Peer == Down andalso LT == Sentinel -> true;
+                          (_) -> false
+                      end, meck:history(ra_server))
+            end,
+        ?assert(try_n_times(ForwardedToLeader, 100)),
+        receive {snapshot_sender_down, normal} -> ok;
+                {snapshot_sender_down, Info} ->
+                    ct:fail({unexpected_sender_exit, Info})
+        after 5000 -> ct:fail(snapshot_sender_not_stopped)
+        end
+    after
+        meck:unload(ra_server),
+        meck:unload(ra_log_snapshot_state)
+    end,
 
     %% once the target stops rejecting it installs the snapshot for real and
     %% the cluster converges - i.e. the leader recovered without getting stuck

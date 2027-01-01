@@ -703,6 +703,8 @@ candidate(info, {'DOWN', _MRef, process, Pid, Info}, State0) ->
 candidate(info, {Status, Node, InfoList}, State0)
   when Status =:= nodedown orelse Status =:= nodeup ->
     handle_node_status_change(Node, Status, InfoList, ?FUNCTION_NAME, State0);
+candidate({timeout, {snapshot_retry, _}}, {snapshot_retry, _}, State) ->
+    {keep_state, State};
 candidate(info, {node_event, _Node, _Evt}, State) ->
     {keep_state, State};
 candidate(_, tick_timeout,
@@ -764,6 +766,8 @@ pre_vote(info, {node_event, _Node, _Evt}, State) ->
 pre_vote(info, {Status, Node, InfoList}, State0)
   when Status =:= nodedown orelse Status =:= nodeup ->
     handle_node_status_change(Node, Status, InfoList, ?FUNCTION_NAME, State0);
+pre_vote({timeout, {snapshot_retry, _}}, {snapshot_retry, _}, State) ->
+    {keep_state, State};
 pre_vote(info, {'DOWN', _MRef, process, Pid, Info}, State0) ->
     handle_process_down(Pid, Info, ?FUNCTION_NAME, State0);
 pre_vote(_, tick_timeout,
@@ -907,6 +911,8 @@ follower(info, {node_event, Node, up}, State) ->
 follower(info, {Status, Node, InfoList}, State0)
   when Status =:= nodedown orelse Status =:= nodeup ->
     handle_node_status_change(Node, Status, InfoList, ?FUNCTION_NAME, State0);
+follower({timeout, {snapshot_retry, _}}, {snapshot_retry, _}, State) ->
+    {keep_state, State};
 follower(_, tick_timeout,
          #state{conf = #conf{tick_timeout = TickTimeMs},
                 commit_rate = CommitRate0,
@@ -955,6 +961,8 @@ receive_snapshot(enter, OldState, State0 = #state{conf = Conf}) ->
     {keep_state, State,
      [{state_timeout, ReceiveSnapshotTimeout, receive_snapshot_timeout}
       | Actions]};
+receive_snapshot({timeout, {snapshot_retry, _}}, {snapshot_retry, _}, State) ->
+    {keep_state, State};
 receive_snapshot(_, tick_timeout,
                  #state{commit_rate = CommitRate0,
                         server_state = ServerState} = State0) ->
@@ -1332,14 +1340,19 @@ format_status(#{state := StateName,
 
 handle_enter(RaftState, OldRaftState,
              #state{conf = #conf{name = Name},
-                    server_state = ServerState0} = State) ->
-    case (OldRaftState == leader orelse OldRaftState == await_condition)
-         andalso RaftState =/= leader
-         andalso RaftState =/= await_condition of
+                    server_state = ServerState0,
+                    monitors = Monitors0} = State) ->
+    LeavingLeader = snapshot_sender_leader_state(OldRaftState)
+                    andalso not snapshot_sender_leader_state(RaftState),
+    {Monitors, CancelRetries} = case LeavingLeader of
         true ->
-            stop_snapshot_senders(ServerState0);
+            stop_snapshot_senders(ServerState0),
+            Cancels = [{{timeout, {snapshot_retry, PeerId}}, infinity,
+                        undefined} || PeerId <- maps:keys(
+                                                ra_server:peers(ServerState0))],
+            {ra_monitors:remove_all(snapshot_sender, Monitors0), Cancels};
         false ->
-            ok
+            {Monitors0, []}
     end,
     Membership = ra_server:get_membership(ServerState0),
     true = ets:insert(ra_state, {Name, RaftState, Membership}),
@@ -1363,8 +1376,16 @@ handle_enter(RaftState, OldRaftState,
                     current_term(State), machine_version(State),
                     LastApplied])
     end,
-    handle_effects(RaftState, Effects, cast,
-                   State#state{server_state = ServerState}).
+    {State1, Actions} = handle_effects(
+                          RaftState, Effects, cast,
+                          State#state{server_state = ServerState,
+                                      monitors = Monitors}),
+    {State1, CancelRetries ++ Actions}.
+
+snapshot_sender_leader_state(leader) -> true;
+snapshot_sender_leader_state(await_condition) -> true;
+snapshot_sender_leader_state(terminating_leader) -> true;
+snapshot_sender_leader_state(_) -> false.
 
 handle_leader(Msg, #state{server_state = ServerState0} = State0) ->
     try ra_server:handle_leader(Msg, ServerState0) of
@@ -1717,7 +1738,9 @@ handle_effect(leader, {send_snapshot, To, {SnapState, _Id, Term}}, _,
                            end,
             SS = ra_server:update_peer(To,
                                        #{status => {snapshot_backoff,
-                                                     AttemptCount}}, SS0),
+                                                     AttemptCount},
+                                         snapshot_waiting_for_write => true},
+                                       SS0),
             Retry = {{timeout, {snapshot_retry, To}}, 100,
                      {snapshot_retry, To}},
             {State#state{server_state = SS}, [Retry | Actions]};
@@ -2203,6 +2226,18 @@ send_snapshots(Id, Term, {_, ToNode} = To, ChunkSize,
                     %% Query ra_log_snapshot_state table for live indexes
                     SnapshotEntries = ra_log_snapshot_state:read(ra_log_snapshot_state,
                                                                  UId),
+                    case SnapshotEntries of
+                        {UID, TableSnapIdx, _, _}
+                          when TableSnapIdx =/= SnapIdx ->
+                            ?INFO("~ts: aborting snapshot send to ~tw: "
+                                  "table snapshot index ~b does not match "
+                                  "requested index ~b",
+                                  [LogId, To, TableSnapIdx, SnapIdx]),
+                            exit({snapshot_index_mismatch, TableSnapIdx,
+                                  SnapIdx});
+                        _ ->
+                            ok
+                    end,
                     LiveCount = case SnapshotEntries of
                                     {UID, SnapIdx, _, Live} ->
                                         ra_seq:length(Live);
@@ -2224,33 +2259,18 @@ send_snapshots(Id, Term, {_, ToNode} = To, ChunkSize,
                             %% first send the init phase
                             try gen_statem:call(To, RPC,
                                                 {dirty_timeout, InstallTimeout}) of
-                                #install_snapshot_result{} ->
-                                    ok;
-                                #append_entries_reply{} = AER ->
-                                    %% the target's last applied index is at or
-                                    %% ahead of the snapshot index so it rejected
-                                    %% the snapshot with an append_entries_reply.
-                                    %% Forward it to the leader so it can correct
-                                    %% next_index for this peer, then finish
-                                    %% normally rather than crashing and entering
-                                    %% a pointless snapshot retry loop.
-                                    ?DEBUG("~ts: ~tw is at or ahead of snapshot "
-                                           "index ~b, forwarding its "
-                                           "append_entries_reply to the leader",
-                                           [LogId, To, SnapIdx]),
-                                    ok = gen_statem:cast(Id, {To, AER}),
-                                    exit(normal);
-                                Unexp ->
-                                    ?INFO("~ts: ~tw returned an unexpected"
-                                          " install snapshot result ~w",
-                                          [LogId, To, Unexp]),
-                                    exit(unexpected_install_snapshot_result)
+                                Reply ->
+                                    accept_snapshot_reply(RPC, To, Reply)
                             catch exit:{noproc, _}:_ ->
                                       ?INFO("~ts: ~tw not ready to receive snapshot, "
                                             "reason: noproc", [LogId, To]),
                                       %% no process, not ready yet, exit to
                                       %% reduce sasl logging
                                       exit(snapshot_receiver_not_ready_yet);
+                                  exit:normal ->
+                                      exit(normal);
+                                  exit:{shutdown, snapshot_receiver_left} ->
+                                      exit({shutdown, snapshot_receiver_left});
                                   C:E:S ->
                                       erlang:raise(C, E, safe_stacktrace(S))
                             end,
@@ -2271,20 +2291,18 @@ send_snapshots(Id, Term, {_, ToNode} = To, ChunkSize,
                                 MaybeFlru ->
                                     _ = maybe_evict_flru(MaybeFlru),
                                     ok
-                            catch Class:Err:Stack ->
+                            catch exit:normal ->
+                                      exit(normal);
+                                  exit:{shutdown, snapshot_receiver_left} ->
+                                      exit({shutdown, snapshot_receiver_left});
+                                  Class:Err:Stack ->
                                       ?INFO("~ts: send_pre_snapshot_entries "
                                             "encountered an error: ~W",
                                             [LogId, Err, 10]),
                                       erlang:raise(Class, Err,
                                                    safe_stacktrace(Stack))
                             end,
-                            ok;
-                        {UID, TableSnapIdx, _SmallestIdx, _LiveIndexes} ->
-                            ?INFO("~ts: aborting snapshot send to ~tw: "
-                                  "table snapshot index ~b does not match "
-                                  "requested index ~b",
-                                  [LogId, To, TableSnapIdx, SnapIdx]),
-                            exit({snapshot_index_mismatch, TableSnapIdx, SnapIdx})
+                            ok
                     end,
 
                     Result = send_snapshot_chunks(RPC, To, ReadState, 1,
@@ -2312,7 +2330,7 @@ send_snapshot_chunks(RPC0, To, ReadState0, Num, ChunkSize,
                                      data = Data},
     Res1 = gen_statem:call(To, RPC1,
                            {dirty_timeout, InstallTimeout}),
-    accept_snapshot_reply(RPC0#install_snapshot_rpc.leader_id, To, Res1),
+    accept_snapshot_reply(RPC0, To, Res1),
     case ContState of
         {next, ReadState1} ->
             send_snapshot_chunks(RPC0, To, ReadState1, Num + 1,
@@ -2348,7 +2366,7 @@ send_pre_snapshot_entries0(Id, To, RPC, SeqIter, CurrentEnts,
             RPC1 = RPC#install_snapshot_rpc{chunk_state = {0, pre},
                                             data = CurrentEnts},
             Res = gen_statem:call(To, RPC1, {dirty_timeout, InstallTimeout}),
-            accept_snapshot_reply(Id, To, Res),
+            accept_snapshot_reply(RPC, To, Res),
             Flru0;
         {NextIs, NextSeqIter} ->
             %% Pipeline: start async read for next chunk, then send current chunk
@@ -2358,7 +2376,7 @@ send_pre_snapshot_entries0(Id, To, RPC, SeqIter, CurrentEnts,
             RPC1 = RPC#install_snapshot_rpc{chunk_state = {0, pre},
                                             data = CurrentEnts},
             Res = gen_statem:call(To, RPC1, {dirty_timeout, InstallTimeout}),
-            accept_snapshot_reply(Id, To, Res),
+            accept_snapshot_reply(RPC, To, Res),
             {NextEnts, Flru1} = read_snapshot_entries(
                                    ReqId, Id, To, RPC, NextIs,
                                    InstallTimeout, ReceiveTimeout, Flru0),
@@ -2386,8 +2404,7 @@ await_snapshot_read(ReqId, Id, To, RPC, Deadline, Timeout,
     Remaining = Deadline - erlang:monotonic_time(millisecond),
     case Remaining > 0 of
         false ->
-            _ = gen_statem:receive_response(ReqId, 0),
-            error(read_entries_timeout);
+            read_response_or_timeout(ReqId);
         true ->
             case gen_statem:wait_response(ReqId,
                                           min(Remaining, KeepaliveInterval)) of
@@ -2402,24 +2419,43 @@ await_snapshot_read(ReqId, Id, To, RPC, Deadline, Timeout,
                                           chunk_state = {0, pre}, data = []},
                             Reply = gen_statem:call(
                                       To, Keepalive,
-                                      {dirty_timeout,
-                                       min(Timeout, ReadRemaining)}),
-                            accept_snapshot_reply(Id, To, Reply),
+                                      {dirty_timeout, ReadRemaining}),
+                            accept_snapshot_reply(RPC, To, Reply),
                             await_snapshot_read(ReqId, Id, To, RPC, Deadline,
                                                 Timeout, KeepaliveInterval);
                         _ ->
-                            _ = gen_statem:receive_response(ReqId, 0),
-                            error(read_entries_timeout)
+                            read_response_or_timeout(ReqId)
                     end
             end
     end.
 
-accept_snapshot_reply(_Id, _To, #install_snapshot_result{}) ->
-    ok;
-accept_snapshot_reply(Id, To, #append_entries_reply{} = Reply) ->
+read_response_or_timeout(ReqId) ->
+    case gen_statem:receive_response(ReqId, 0) of
+        {reply, {ok, ReadPlan}} -> ReadPlan;
+        {error, Reason} -> error(Reason);
+        _ -> error(read_entries_timeout)
+    end.
+
+accept_snapshot_reply(#install_snapshot_rpc{term = Term,
+                                            leader_id = Id}, To,
+                      #install_snapshot_result{term = ReplyTerm} = Reply)
+  when is_integer(ReplyTerm), ReplyTerm > Term ->
     ok = gen_statem:cast(Id, {To, Reply}),
-    exit(snapshot_receiver_left);
-accept_snapshot_reply(_Id, _To, Reply) ->
+    exit(normal);
+accept_snapshot_reply(_RPC, _To, #install_snapshot_result{}) ->
+    ok;
+accept_snapshot_reply(#install_snapshot_rpc{term = Term,
+                                            leader_id = Id,
+                                            meta = #{index := SnapIdx}}, To,
+                      #append_entries_reply{term = ReplyTerm,
+                                            last_index = PeerLastIdx} = Reply) ->
+    ok = gen_statem:cast(Id, {To, Reply}),
+    case (is_integer(ReplyTerm) andalso ReplyTerm > Term) orelse
+         (is_integer(PeerLastIdx) andalso PeerLastIdx >= SnapIdx) of
+        true -> exit(normal);
+        false -> exit({shutdown, snapshot_receiver_left})
+    end;
+accept_snapshot_reply(_RPC, _To, Reply) ->
     error({unexpected_install_snapshot_result, Reply}).
 
 snapshot_entries(Indexes, Entries) ->
